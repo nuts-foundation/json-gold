@@ -206,18 +206,11 @@ func RemoveBase(baseobj interface{}, iri string) string {
 		if !strings.HasSuffix(base.NormalizedPath, "/") || baseSegments[0] == "" {
 			baseSegments = baseSegments[0 : len(baseSegments)-1]
 		}
-		for i := 0; i < len(baseSegments); i++ {
-			rval += "../"
-		}
+		rval = strings.Repeat("../", len(baseSegments))
 	}
 
 	// prepend remaining segments
-	if len(iriSegments) > 0 {
-		rval += iriSegments[0]
-	}
-	for i := 1; i < len(iriSegments); i++ {
-		rval += "/" + iriSegments[i]
-	}
+	rval += strings.Join(iriSegments, "/")
 
 	// add query and hash
 	if rel.Query != "" {

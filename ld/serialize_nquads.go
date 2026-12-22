@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -110,13 +112,10 @@ func toNQuad(triple *Quad, graphName string) string {
 	return q
 }
 
+var escaper = strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\n", "\\n", "\r", "\\r", "\t", "\\t")
+
 func escape(str string) string {
-	str = strings.ReplaceAll(str, "\\", "\\\\")
-	str = strings.ReplaceAll(str, "\"", "\\\"")
-	str = strings.ReplaceAll(str, "\n", "\\n")
-	str = strings.ReplaceAll(str, "\r", "\\r")
-	str = strings.ReplaceAll(str, "\t", "\\t")
-	return str
+	return escaper.Replace(str)
 }
 
 type lineScanner interface {

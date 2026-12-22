@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -22,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/pquerna/cachecontrol"
@@ -226,9 +229,11 @@ func ParseLinkHeader(header string) map[string][]map[string]string {
 // CachingDocumentLoader is an overlay on top of DocumentLoader instance
 // which allows caching documents as soon as they get retrieved
 // from the underlying loader. You may also preload it with documents -
-// this is useful for testing.
+// this is useful for testing. It is safe for concurrent use if the underlying
+// loader is.
 type CachingDocumentLoader struct {
 	nextLoader DocumentLoader
+	mutex      sync.RWMutex // protects cache
 	cache      map[string]*RemoteDocument
 }
 
@@ -245,21 +250,30 @@ func NewCachingDocumentLoader(nextLoader DocumentLoader) *CachingDocumentLoader 
 // LoadDocument returns a RemoteDocument containing the contents of the JSON resource
 // from the given URL.
 func (cdl *CachingDocumentLoader) LoadDocument(u string) (*RemoteDocument, error) {
-	if doc, cached := cdl.cache[u]; cached {
+	cdl.mutex.RLock()
+	doc, cached := cdl.cache[u]
+	cdl.mutex.RUnlock()
+	if cached {
 		return doc, nil
 	} else {
 		doc, err := cdl.nextLoader.LoadDocument(u)
 		if err != nil {
 			return nil, err
 		}
-		cdl.cache[u] = doc
+		cdl.set(u, doc)
 		return doc, nil
 	}
 }
 
+func (cdl *CachingDocumentLoader) set(u string, doc *RemoteDocument) {
+	cdl.mutex.Lock()
+	defer cdl.mutex.Unlock()
+	cdl.cache[u] = doc
+}
+
 // AddDocument populates the cache with the given document (doc) for the provided URL (u).
 func (cdl *CachingDocumentLoader) AddDocument(u string, doc interface{}) {
-	cdl.cache[u] = &RemoteDocument{DocumentURL: u, Document: doc, ContextURL: ""}
+	cdl.set(u, &RemoteDocument{DocumentURL: u, Document: doc, ContextURL: ""})
 }
 
 // PreloadWithMapping populates the cache with a number of documents which may be loaded
@@ -276,7 +290,7 @@ func (cdl *CachingDocumentLoader) PreloadWithMapping(urlMap map[string]string) e
 		if err != nil {
 			return err
 		}
-		cdl.cache[srcURL] = doc
+		cdl.set(srcURL, doc)
 	}
 	return nil
 }
@@ -288,9 +302,10 @@ type cachedRemoteDocument struct {
 }
 
 // RFC7324CachingDocumentLoader respects RFC7324 caching headers in order to
-// cache effectively
+// cache effectively. It is safe for concurrent use.
 type RFC7324CachingDocumentLoader struct {
 	httpClient *http.Client
+	mutex      sync.RWMutex // protects cache
 	cache      map[string]*cachedRemoteDocument
 }
 
@@ -311,7 +326,9 @@ func NewRFC7324CachingDocumentLoader(httpClient *http.Client) *RFC7324CachingDoc
 // LoadDocument returns a RemoteDocument containing the contents of the JSON resource
 // from the given URL.
 func (rcdl *RFC7324CachingDocumentLoader) LoadDocument(u string) (*RemoteDocument, error) {
+	rcdl.mutex.RLock()
 	entry, ok := rcdl.cache[u]
+	rcdl.mutex.RUnlock()
 	now := time.Now()
 
 	// First we check if we hit in the cache, and the cache entry is valid
@@ -425,7 +442,9 @@ func (rcdl *RFC7324CachingDocumentLoader) LoadDocument(u string) (*RemoteDocumen
 			expireTime:     expireTime,
 			neverExpires:   neverExpires,
 		}
+		rcdl.mutex.Lock()
 		rcdl.cache[u] = cacheEntry
+		rcdl.mutex.Unlock()
 	}
 
 	return remoteDoc, nil

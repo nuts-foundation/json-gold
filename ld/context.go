@@ -12,6 +12,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -19,16 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
 
 var (
-	ignoredKeywordPattern = regexp.MustCompile("^@[a-zA-Z]+$")
-	invalidPrefixPattern  = regexp.MustCompile("[:/]")
-	iriLikeTermPattern    = regexp.MustCompile(`(?::[^:])|/`)
-
 	nonTermDefKeys = map[string]bool{
 		"@base":      true,
 		"@direction": true,
@@ -40,6 +38,33 @@ var (
 	}
 )
 
+// isIgnoredKeyword returns true if the value has the form of a keyword: "@" followed by one or more ASCII letters.
+// Such terms and values are reserved for future use and ignored, unless they are a keyword.
+func isIgnoredKeyword(value string) bool {
+	if len(value) < 2 || value[0] != '@' {
+		return false
+	}
+	for i := 1; i < len(value); i++ {
+		if c := value[i] | 0x20; c < 'a' || c > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+// isIRILikeTerm returns true if the term contains a slash, or a colon followed by another character than a colon.
+func isIRILikeTerm(term string) bool {
+	if strings.Contains(term, "/") {
+		return true
+	}
+	for i := 1; i < len(term); i++ {
+		if term[i-1] == ':' && term[i] != ':' {
+			return true
+		}
+	}
+	return false
+}
+
 // Context represents a JSON-LD context and provides easy access to specific
 // keys and operations.
 type Context struct {
@@ -50,7 +75,14 @@ type Context struct {
 	options         *JsonLdOptions
 	inverse         map[string]interface{} // cache for inverse context
 	previousContext *Context
-	fastCurieMap    map[string]interface{}
+	fastCurieMap    map[string]FastCurieEntry // entries by IRI
+	curieLengths    []int                     // the different lengths of the IRIs in fastCurieMap, in order
+
+	// sharedTerms and sharedProtected are set if another context has the same TermDefinitions or Protected map.
+	// Then createTermDefinition makes a copy first.
+	sharedTerms, sharedProtected bool
+	// temporary is set if this context isn't used anymore after it is parsed, so the result can change its maps
+	temporary bool
 }
 
 type Values struct {
@@ -104,6 +136,10 @@ func (td *TermDefinition) Copy() *TermDefinition {
 }
 
 func DeepCompareTermDef(lhs *TermDefinition, rhs *TermDefinition, listOrderMatters bool) bool {
+	return deepCompareTermDef(lhs, rhs, listOrderMatters, nil)
+}
+
+func deepCompareTermDef(lhs *TermDefinition, rhs *TermDefinition, listOrderMatters bool, work *workCounter) bool {
 	return lhs.ID == rhs.ID &&
 		lhs.Reverse == rhs.Reverse &&
 		lhs.Type == rhs.Type &&
@@ -114,7 +150,7 @@ func DeepCompareTermDef(lhs *TermDefinition, rhs *TermDefinition, listOrderMatte
 		reflect.DeepEqual(lhs.Container, rhs.Container) &&
 		reflect.DeepEqual(lhs.Direction, rhs.Direction) && lhs.HasDirection == rhs.HasDirection &&
 		reflect.DeepEqual(lhs.Language, rhs.Language) && lhs.HasLanguage == rhs.HasLanguage &&
-		DeepCompare(lhs.Context, rhs.Context, listOrderMatters)
+		deepCompare(lhs.Context, rhs.Context, listOrderMatters, work)
 }
 
 type FastCurieEntry struct {
@@ -133,7 +169,7 @@ func NewContext(values map[string]interface{}, options *JsonLdOptions) *Context 
 		options:         options,
 		TermDefinitions: make(map[string]*TermDefinition),
 		Protected:       make(map[string]bool),
-		fastCurieMap:    make(map[string]any),
+		fastCurieMap:    make(map[string]FastCurieEntry),
 	}
 
 	context.Values.Base = options.Base
@@ -168,7 +204,7 @@ func (c *Context) AsMap() map[string]interface{} {
 	return res
 }
 
-// CopyContext creates a full copy of the given context.
+// CopyContext creates a copy of the given context, which can be changed without changing the original.
 func CopyContext(ctx *Context) *Context {
 	context := NewContext(nil, ctx.options)
 	if ctx.Values != nil {
@@ -186,11 +222,70 @@ func CopyContext(ctx *Context) *Context {
 
 	// do not copy c.inverse, because it will be regenerated
 
-	if ctx.previousContext != nil {
-		context.previousContext = CopyContext(ctx.previousContext)
-	}
+	// the previous context is never changed, so there is no need to copy it
+	context.previousContext = ctx.previousContext
 
 	return context
+}
+
+// forOperation returns the context for use in an operation with the given options, instead of the operation for which the
+// context was created. The context itself doesn't change, so several operations can use it.
+func (c *Context) forOperation(options *JsonLdOptions) *Context {
+	result := *c
+	result.options = c.options.Copy()
+	result.options.work = options.work
+	result.options.SafeMode = c.options.SafeMode || options.SafeMode
+	// parse changes the values of the result
+	result.Values = &Values{}
+	if c.Values != nil {
+		*result.Values = *c.Values
+	}
+	result.sharedTerms, result.sharedProtected = true, true
+	if c.previousContext != nil {
+		result.previousContext = c.previousContext.forOperation(options)
+	}
+	return &result
+}
+
+// shallowCopy returns a copy for parse, that shares the terms with this context until one of them changes.
+func (c *Context) shallowCopy() *Context {
+	result := *c
+	result.Values = &Values{}
+	if c.Values != nil {
+		*result.Values = *c.Values
+	}
+	result.inverse, result.fastCurieMap = nil, nil // these will be regenerated
+	result.sharedTerms, result.sharedProtected, result.temporary = true, true, false
+	return &result
+}
+
+// copySharedTerms gives this context its own TermDefinitions, so they can be changed.
+func (c *Context) copySharedTerms() error {
+	if !c.sharedTerms {
+		return nil
+	}
+	if err := c.options.work.spend(workPerCopiedTerm * len(c.TermDefinitions)); err != nil {
+		return err
+	}
+	terms := make(map[string]*TermDefinition, len(c.TermDefinitions)+1)
+	for term, definition := range c.TermDefinitions {
+		terms[term] = definition
+	}
+	c.TermDefinitions, c.sharedTerms = terms, false
+	return nil
+}
+
+// protect marks a term as protected.
+func (c *Context) protect(term string) {
+	if c.sharedProtected {
+		_ = c.options.work.spend(workPerCopiedTerm * len(c.Protected)) // the next step of parse returns the error
+		protected := make(map[string]bool, len(c.Protected)+1)
+		for t := range c.Protected {
+			protected[t] = true
+		}
+		c.Protected, c.sharedProtected = protected, false
+	}
+	c.Protected[term] = true
 }
 
 // Parse processes a local context, retrieving any URLs as necessary, and
@@ -200,7 +295,15 @@ func CopyContext(ctx *Context) *Context {
 // than just parsing the context. In particular, we need to check if additional logic is required
 // to load remote scoped contexts.
 func (c *Context) Parse(localContext interface{}) (*Context, error) {
-	return c.parse(localContext, make([]string, 0), false, true, false, false)
+	result, err := c.parse(localContext, make([]string, 0), false, true, false, false)
+	if err != nil {
+		return nil, err
+	}
+	if result.sharedTerms || result.sharedProtected {
+		// the caller can change the maps
+		result = CopyContext(result)
+	}
+	return result, nil
 }
 
 // parse processes a local context, retrieving any URLs as necessary, and
@@ -209,6 +312,8 @@ func (c *Context) Parse(localContext interface{}) (*Context, error) {
 // If parsingARemoteContext is true, localContext represents a remote context
 // that has been parsed and sent into this method. This must be set to know
 // whether to propagate the @base key from the context to the result.
+//
+// remoteContexts has the URLs of the remote contexts that contain localContext, to detect cycles.
 func (c *Context) parse(localContext interface{}, remoteContexts []string, parsingARemoteContext, propagate,
 	protected, overrideProtected bool) (*Context, error) { //nolint:unparam
 
@@ -230,17 +335,27 @@ func (c *Context) parse(localContext interface{}, remoteContexts []string, parsi
 		}
 	}
 
+	if err := c.options.work.spend(workPerContext); err != nil {
+		return nil, err
+	}
+
 	// 1. Initialize result to the result of cloning active context.
-	result := CopyContext(c)
+	result := c.shallowCopy()
 
 	// track the previous context
 	// if not propagating, make sure result has a previous context
 	if !propagate && result.previousContext == nil {
 		result.previousContext = c
+	} else if c.temporary {
+		result.sharedTerms, result.sharedProtected = c.sharedTerms, c.sharedProtected
 	}
 
 	// 3)
 	for _, context := range contexts {
+		if err := c.options.work.spend(workPerContext); err != nil {
+			return nil, err
+		}
+
 		// 3.1)
 		if context == nil {
 			// We can't nullify if there are protected terms and we're
@@ -261,17 +376,19 @@ func (c *Context) parse(localContext interface{}, remoteContexts []string, parsi
 
 		switch ctx := context.(type) {
 		case *Context:
-			result = ctx
+			result = ctx.forOperation(c.options)
 		// 3.2)
 		case string:
-			uri := Resolve(result.Values.Base, ctx)
+			if err := c.options.work.spend(workPerReference + len(remoteContexts)); err != nil {
+				return nil, err
+			}
+			uri := c.options.work.resolve(result.Values.Base, ctx)
 			// 3.2.2
 			for _, remoteCtx := range remoteContexts {
 				if remoteCtx == uri {
 					return nil, NewJsonLdError(RecursiveContextInclusion, uri)
 				}
 			}
-			remoteContexts = append(remoteContexts, uri)
 
 			// 3.2.3: Dereference context
 			rd, err := c.options.DocumentLoader.LoadDocument(uri)
@@ -288,9 +405,13 @@ func (c *Context) parse(localContext interface{}, remoteContexts []string, parsi
 			}
 
 			// 3.2.4
-			remoteContextsCpy := make([]string, 0, len(remoteContexts))
-			copy(remoteContextsCpy, remoteContexts)
-			resultRef, err := result.parse(context, remoteContextsCpy, true, true, false, overrideProtected)
+			// Only the contexts that contain this one are passed on, so using a context twice is not a cycle.
+			parents := append(slices.Clone(remoteContexts), uri)
+			// the remote context can keep the current result as its previous context, then it doesn't take its maps
+			previous := result
+			previous.temporary = true
+			resultRef, err := previous.parse(context, parents, true, true, false, overrideProtected)
+			previous.temporary = false
 			if err != nil {
 				return nil, err
 			}
@@ -340,7 +461,10 @@ func (c *Context) parse(localContext interface{}, remoteContexts []string, parsi
 			if !isString {
 				return nil, NewJsonLdError(InvalidImportValue, "@import must be a string")
 			}
-			uri := Resolve(result.Values.Base, importStr)
+			if err := c.options.work.spend(workPerReference); err != nil {
+				return nil, err
+			}
+			uri := c.options.work.resolve(result.Values.Base, importStr)
 
 			rd, err := c.options.DocumentLoader.LoadDocument(uri)
 			if err != nil {
@@ -361,11 +485,20 @@ func (c *Context) parse(localContext interface{}, remoteContexts []string, parsi
 						fmt.Sprintf("%s must not include @import entry", importStr))
 				}
 
-				// merge import context into the outer context
-				for k, v := range contextMap {
-					importCtxMap[k] = v
+				if err := c.options.work.spend(len(importCtxMap) + len(contextMap)); err != nil {
+					return nil, err
 				}
-				contextMap = importCtxMap
+
+				// merge import context into the outer context
+				// use a copy, as the document loader may return the same document again
+				mergedCtxMap := make(map[string]interface{}, len(importCtxMap)+len(contextMap))
+				for k, v := range importCtxMap {
+					mergedCtxMap[k] = v
+				}
+				for k, v := range contextMap {
+					mergedCtxMap[k] = v
+				}
+				contextMap = mergedCtxMap
 			} else {
 				return nil, NewJsonLdError(InvalidRemoteContext, fmt.Sprintf("%s must be an object", importStr))
 			}
@@ -377,14 +510,14 @@ func (c *Context) parse(localContext interface{}, remoteContexts []string, parsi
 			if baseValue == nil {
 				result.Values.Base = ""
 			} else if baseString, isString := baseValue.(string); isString {
-				if IsAbsoluteIri(baseString) {
+				if c.options.work.isAbsoluteIri(baseString) {
 					result.Values.Base = baseString
 				} else {
 					baseURI := result.Values.Base
-					if !IsAbsoluteIri(baseURI) {
+					if !c.options.work.isAbsoluteIri(baseURI) {
 						return nil, NewJsonLdError(InvalidBaseIRI, baseURI)
 					}
-					result.Values.Base = Resolve(baseURI, baseString)
+					result.Values.Base = c.options.work.resolve(baseURI, baseString)
 				}
 			} else {
 				return nil, NewJsonLdError(InvalidBaseIRI, "the value of @base in a @context must be a string or null")
@@ -398,7 +531,7 @@ func (c *Context) parse(localContext interface{}, remoteContexts []string, parsi
 				result.Values.Language = ""
 			} else if languageString, isString := languageValue.(string); isString {
 				result.Values.HasLanguage = true
-				result.Values.Language = strings.ToLower(languageString)
+				result.Values.Language = c.options.work.toLower(languageString)
 			} else {
 				return nil, NewJsonLdError(InvalidDefaultLanguage, languageValue)
 			}
@@ -410,7 +543,7 @@ func (c *Context) parse(localContext interface{}, remoteContexts []string, parsi
 				result.Values.Direction = ""
 			} else if directionString, isString := directionValue.(string); isString {
 				if directionString == "rtl" || directionString == "ltr" {
-					result.Values.Direction = strings.ToLower(directionString)
+					result.Values.Direction = c.options.work.toLower(directionString)
 				} else {
 					return nil, NewJsonLdError(InvalidBaseDirection, directionValue)
 				}
@@ -441,7 +574,7 @@ func (c *Context) parse(localContext interface{}, remoteContexts []string, parsi
 			if vocabValue == nil {
 				result.Values.Vocab = nil
 			} else if vocabString, isString := vocabValue.(string); isString {
-				if !IsAbsoluteIri(vocabString) && c.processingMode(1.0) {
+				if !c.options.work.isAbsoluteIri(vocabString) && c.processingMode(1.0) {
 					return nil, NewJsonLdError(InvalidVocabMapping, "@vocab must be an absolute IRI in 1.0 mode")
 				}
 				expandedVocab, err := result.ExpandIri(vocabString, true, true, nil, nil)
@@ -458,12 +591,17 @@ func (c *Context) parse(localContext interface{}, remoteContexts []string, parsi
 		// all its terms to be "protected" (exceptions can be made on a
 		// per-definition basis)
 		if protectedVal, protectedPresent := contextMap["@protected"]; protectedPresent {
-			defined["@protected"] = protectedVal.(bool)
+			protectedBool, isBool := protectedVal.(bool)
+			if !isBool {
+				return nil, NewJsonLdError(InvalidContextEntry, "@protected value must be a boolean")
+			}
+			defined["@protected"] = protectedBool
 		} else if protected {
 			defined["@protected"] = true
 		}
 
-		for key := range contextMap {
+		// use a fixed order, because the result can depend on it when terms refer to each other
+		for _, key := range GetOrderedKeys(contextMap) {
 			if _, skip := nonTermDefKeys[key]; !skip {
 				if err := result.createTermDefinition(contextMap, key, defined, overrideProtected); err != nil {
 					return nil, err
@@ -492,6 +630,10 @@ func (c *Context) CompactValue(activeProperty string, value map[string]interface
 	// whether or not the value has an @index that must be preserved
 	_, hasIndex := value["@index"]
 	idVal, hasID := value["@id"]
+	idStr, isString := idVal.(string)
+	if hasID && !isString {
+		return nil, NewJsonLdError(InvalidIDValue, "value of @id must be a string")
+	}
 	typeVal, hasType := value["@type"]
 	//preserveIndex := hasIndex && !isIndexContainer
 
@@ -510,24 +652,28 @@ func (c *Context) CompactValue(activeProperty string, value map[string]interface
 
 	languageVal := ""
 	if s := value["@language"]; s != nil {
-		languageVal = s.(string)
+		if languageVal, isString = s.(string); !isString {
+			return nil, NewJsonLdError(InvalidLanguageTaggedString, "@language value must be a string")
+		}
 	}
 
 	directionVal := ""
 	if s := value["@direction"]; s != nil {
-		directionVal = s.(string)
+		if directionVal, isString = s.(string); !isString {
+			return nil, NewJsonLdError(InvalidBaseDirection, "@direction value must be a string")
+		}
 	}
 
 	var err error
 
 	if hasID && idOrIndex { // 4
 		if propType == "@id" { // 4.1
-			result, err = c.CompactIri(idVal.(string), nil, false, false)
+			result, err = c.CompactIri(idStr, nil, false, false)
 			if err != nil {
 				return nil, err
 			}
 		} else if propType == "@vocab" { // 4.2
-			result, err = c.CompactIri(idVal.(string), nil, true, false)
+			result, err = c.CompactIri(idStr, nil, true, false)
 			if err != nil {
 				return nil, err
 			}
@@ -536,7 +682,7 @@ func (c *Context) CompactValue(activeProperty string, value map[string]interface
 			if err != nil {
 				return nil, err
 			}
-			compactedValue, err := c.CompactIri(idVal.(string), nil, false, false)
+			compactedValue, err := c.CompactIri(idStr, nil, false, false)
 			if err != nil {
 				return nil, err
 			}
@@ -577,14 +723,22 @@ func (c *Context) CompactValue(activeProperty string, value map[string]interface
 		if tt, isArray := newMap["@type"].([]interface{}); isArray {
 			newTT := make([]interface{}, len(tt))
 			for i, t := range tt {
-				newTT[i], err = c.CompactIri(t.(string), nil, true, false)
+				typeStr, isString := t.(string)
+				if !isString {
+					return nil, NewJsonLdError(InvalidTypeValue, "@type value must be a string or array of strings")
+				}
+				newTT[i], err = c.CompactIri(typeStr, nil, true, false)
 				if err != nil {
 					return nil, err
 				}
 			}
 			newMap["@type"] = newTT
 		} else {
-			newMap["@type"], err = c.CompactIri(newMap["@type"].(string), nil, true, false)
+			typeStr, isString := newMap["@type"].(string)
+			if !isString {
+				return nil, NewJsonLdError(InvalidTypeValue, "@type value must be a string or array of strings")
+			}
+			newMap["@type"], err = c.CompactIri(typeStr, nil, true, false)
 			if err != nil {
 				return nil, err
 			}
@@ -633,6 +787,19 @@ func (c *Context) processingMode(version float64) bool {
 	}
 }
 
+// isIgnoredDefinition returns true if a term definition refers to a value that looks like a keyword but isn't one. Then
+// the term gets no definition.
+func isIgnoredDefinition(definition interface{}) bool {
+	isIgnored := func(value interface{}) bool {
+		text, isString := value.(string)
+		return isString && !IsKeyword(text) && isIgnoredKeyword(text)
+	}
+	if expanded, isMap := definition.(map[string]interface{}); isMap {
+		return isIgnored(expanded["@id"])
+	}
+	return isIgnored(definition)
+}
+
 // createTermDefinition creates a term definition in the active context
 // for a term being processed in a local context as described in
 // http://www.w3.org/TR/json-ld-api/#create-term-definition
@@ -650,8 +817,20 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 
 	value := context[term]
 	mapValue, isMap := value.(map[string]interface{})
+	if err := c.options.work.spend(termWork(term, value)); err != nil {
+		return err
+	}
+	if err := c.copySharedTerms(); err != nil {
+		return err
+	}
 	idValue, hasID := mapValue["@id"]
-	if value == nil || (isMap && hasID && idValue == nil) {
+	isNull := value == nil || (isMap && hasID && idValue == nil)
+	if isNull || isIgnoredDefinition(value) {
+		if previous := c.TermDefinitions[term]; previous != nil && previous.Protected && !overrideProtected {
+			return NewJsonLdError(ProtectedTermRedefinition, "invalid JSON-LD syntax; tried to remove a protected term")
+		}
+	}
+	if isNull {
 		c.TermDefinitions[term] = nil
 		defined[term] = true
 		return nil
@@ -683,7 +862,7 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 		} else {
 			return NewJsonLdError(KeywordRedefinition, term)
 		}
-	} else if ignoredKeywordPattern.MatchString(term) {
+	} else if isIgnoredKeyword(term) {
 		//log.Printf("Terms beginning with '@' are reserved for future use and ignored: %s.", term)
 		return nil
 	}
@@ -741,16 +920,16 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 			return NewJsonLdError(InvalidIRIMapping,
 				fmt.Sprintf("expected string for @reverse value. got %v", reverseValue))
 		}
-		id, err := c.ExpandIri(reverseStr, false, true, context, defined)
+		id, err := c.expandIri(reverseStr, false, true, context, defined, overrideProtected)
 		if err != nil {
 			return err
 		}
-		if !IsAbsoluteIri(id) {
+		if !c.options.work.isAbsoluteIri(id) {
 			return NewJsonLdError(InvalidIRIMapping, fmt.Sprintf(
 				"@context @reverse value must be an absolute IRI or a blank node identifier, got %s", id))
 		}
 
-		if ignoredKeywordPattern.MatchString(reverseStr) {
+		if isIgnoredKeyword(reverseStr) {
 			//log.Printf("Values beginning with '@' are reserved for future use and ignored: %s.", reverseStr)
 			return nil
 		}
@@ -765,24 +944,24 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 
 		if term != idStr {
 
-			if !IsKeyword(idStr) && ignoredKeywordPattern.MatchString(idStr) {
+			if !IsKeyword(idStr) && isIgnoredKeyword(idStr) {
 				//log.Printf("Values beginning with '@' are reserved for future use and ignored: %s.", idStr)
 				return nil
 			}
 
-			res, err := c.ExpandIri(idStr, false, true, context, defined)
+			res, err := c.expandIri(idStr, false, true, context, defined, overrideProtected)
 			if err != nil {
 				return err
 			}
-			if IsKeyword(res) || IsAbsoluteIri(res) {
+			if IsKeyword(res) || c.options.work.isAbsoluteIri(res) {
 				if res == "@context" {
 					return NewJsonLdError(InvalidKeywordAlias, "cannot alias @context")
 				}
 				definition.ID = res
 
-				if iriLikeTermPattern.MatchString(term) {
+				if isIRILikeTerm(term) {
 					defined[term] = true
-					termIRI, err := c.ExpandIri(term, false, true, context, defined)
+					termIRI, err := c.expandIri(term, false, true, context, defined, overrideProtected)
 					if err != nil {
 						return err
 					}
@@ -824,19 +1003,22 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 		if termHasColon {
 			prefix := term[0:colIndex]
 			if _, containsPrefix := context[prefix]; containsPrefix {
+				if err := c.options.work.spend(workPerReference); err != nil {
+					return err
+				}
 				if err := c.createTermDefinition(context, prefix, defined, overrideProtected); err != nil {
 					return err
 				}
 			}
-			if termDef, hasTermDef := c.TermDefinitions[prefix]; hasTermDef {
+			if termDef := c.TermDefinitions[prefix]; termDef != nil {
 				suffix := term[colIndex+1:]
-				definition.ID = termDef.ID + suffix
+				definition.ID = c.options.work.concat(termDef.ID, suffix)
 			} else {
 				definition.ID = term
 			}
 			// 15)
 		} else if vocabValue := c.Values.Vocab; vocabValue != nil {
-			definition.ID = *vocabValue + term
+			definition.ID = c.options.work.concat(*vocabValue, term)
 		} else if term != "@type" {
 			return NewJsonLdError(InvalidIRIMapping, "relative term definition without vocab mapping")
 		}
@@ -844,8 +1026,15 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 
 	// handle term protection
 	valProtected, protectedFound := mapValue["@protected"]
-	if (protectedFound && valProtected.(bool)) || (defined["@protected"] && !(protectedFound && !valProtected.(bool))) {
-		c.Protected[term] = true
+	isProtected := defined["@protected"]
+	if protectedFound {
+		var isBool bool
+		if isProtected, isBool = valProtected.(bool); !isBool {
+			return NewJsonLdError(InvalidTermDefinition, "@protected value must be a boolean")
+		}
+	}
+	if isProtected {
+		c.protect(term)
 		definition.Protected = true
 	}
 
@@ -864,7 +1053,7 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 		if typeStr != "@id" && typeStr != "@vocab" && typeStr != "@json" && typeStr != "@none" {
 			// expand @type to full IRI
 			var err error
-			typeStr, err = c.ExpandIri(typeStr, false, true, context, defined)
+			typeStr, err = c.expandIri(typeStr, false, true, context, defined, overrideProtected)
 			if err != nil {
 				var ldErr *JsonLdError
 				if ok := errors.As(err, &ldErr); !ok || ldErr.Code != InvalidIRIMapping {
@@ -872,7 +1061,7 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 				}
 				return NewJsonLdError(InvalidTypeMapping, typeStr)
 			}
-			if !IsAbsoluteIri(typeStr) {
+			if !c.options.work.isAbsoluteIri(typeStr) {
 				return NewJsonLdError(InvalidTypeMapping, "an @context @type value must be an absolute IRI")
 			}
 			if strings.HasPrefix(typeStr, "_:") {
@@ -891,13 +1080,16 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 		containerValueMap := make(map[string]bool)
 		if isArray {
 			container = make([]string, 0)
-			for _, c := range containerArray {
-				container = append(container, c.(string))
-				containerValueMap[c.(string)] = true
-			}
 		} else {
-			container = []string{containerVal.(string)}
-			containerValueMap[containerVal.(string)] = true
+			containerArray = []interface{}{containerVal}
+		}
+		for _, v := range containerArray {
+			containerStr, isString := v.(string)
+			if !isString {
+				return NewJsonLdError(InvalidContainerMapping, "@context @container value must be a string or an array of strings")
+			}
+			container = append(container, containerStr)
+			containerValueMap[containerStr] = true
 		}
 
 		validContainers := map[string]bool{
@@ -1021,7 +1213,7 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 	_, hasType := val["@type"]
 	if languageVal, hasLanguage := val["@language"]; hasLanguage && !hasType {
 		if language, isString := languageVal.(string); isString {
-			s := strings.ToLower(language)
+			s := c.options.work.toLower(language)
 			definition.Language = &s
 			definition.HasLanguage = true
 		} else if languageVal == nil {
@@ -1034,7 +1226,7 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 
 	// term may be used as prefix
 	if prefixVal, hasPrefix := val["@prefix"]; hasPrefix {
-		if invalidPrefixPattern.MatchString(term) {
+		if strings.ContainsAny(term, ":/") {
 			return NewJsonLdError(InvalidTermDefinition, "@prefix used on compact or relative IRI term")
 		}
 		prefix, isBool := prefixVal.(bool)
@@ -1050,7 +1242,7 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 	// handle direction
 	if directionVal, hasDirection := val["@direction"]; hasDirection {
 		if dir, isString := directionVal.(string); isString {
-			s := strings.ToLower(dir)
+			s := c.options.work.toLower(dir)
 			definition.Direction = &s
 			definition.HasDirection = true
 		} else if directionVal == nil {
@@ -1065,7 +1257,7 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 	// nesting
 	if nestVal, hasNest := val["@nest"]; hasNest {
 		nest, isString := nestVal.(string)
-		if !isString || (nest != "@nest" && nest[0] == '@') {
+		if !isString || nest == "" || (nest != "@nest" && nest[0] == '@') {
 			return NewJsonLdError(InvalidNestValue,
 				"@context @nest value must be a string which is not a keyword other than @nest")
 		}
@@ -1081,9 +1273,12 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 	if prevDefinition != nil {
 		if protectedVal := prevDefinition.Protected; protectedVal && !overrideProtected {
 			// force new term to continue to be protected and see if the mappings would be equal
-			c.Protected[term] = true
+			c.protect(term)
 			definition.Protected = true
-			if !DeepCompareTermDef(prevDefinition, definition, false) {
+			if !deepCompareTermDef(prevDefinition, definition, false, c.options.work) {
+				if err := c.options.work.spend(0); err != nil {
+					return err
+				}
 				return NewJsonLdError(ProtectedTermRedefinition, "invalid JSON-LD syntax; tried to redefine a protected term")
 			}
 		}
@@ -1100,7 +1295,8 @@ func (c *Context) RevertToPreviousContext() *Context {
 	if c.previousContext == nil {
 		return c
 	} else {
-		return CopyContext(c.previousContext)
+		// no need for a copy: parse copies the active context before it changes it
+		return c.previousContext
 	}
 }
 
@@ -1116,19 +1312,33 @@ func (c *Context) RevertToPreviousContext() *Context {
 // defined: a map for tracking cycles in context definitions (only given if called during context processing).
 func (c *Context) ExpandIri(value string, relative bool, vocab bool, context map[string]interface{},
 	defined map[string]bool) (string, error) {
+	return c.expandIri(value, relative, vocab, context, defined, false)
+}
+
+// expandIri is ExpandIri with overrideProtected, which is true if the local context being processed can override
+// protected terms. It has an effect on the terms that are created because the value refers to them.
+func (c *Context) expandIri(value string, relative bool, vocab bool, context map[string]interface{},
+	defined map[string]bool, overrideProtected bool) (string, error) {
 	// 1)
 	if IsKeyword(value) {
 		return value, nil
 	}
 
-	if !IsKeyword(value) && ignoredKeywordPattern.MatchString(value) {
+	if err := c.options.work.spend(textWork(len(value))); err != nil {
+		return "", err
+	}
+
+	if !IsKeyword(value) && isIgnoredKeyword(value) {
 		return "", nil
 	}
 
 	// 2)
 	if context != nil {
 		if _, containsKey := context[value]; containsKey && !defined[value] {
-			if err := c.createTermDefinition(context, value, defined, false); err != nil {
+			if err := c.options.work.spend(workPerReference); err != nil {
+				return "", err
+			}
+			if err := c.createTermDefinition(context, value, defined, overrideProtected); err != nil {
 				return "", err
 			}
 		}
@@ -1136,7 +1346,7 @@ func (c *Context) ExpandIri(value string, relative bool, vocab bool, context map
 	// 3)
 	if termDef, hasTermDef := c.TermDefinitions[value]; vocab && hasTermDef {
 		if termDef != nil {
-			return termDef.ID, nil
+			return termDef.ID, c.options.work.spend(scanWork(len(termDef.ID)))
 		}
 
 		return "", nil
@@ -1156,7 +1366,10 @@ func (c *Context) ExpandIri(value string, relative bool, vocab bool, context map
 		// 4.3)
 		if context != nil {
 			if _, containsPrefix := context[prefix]; containsPrefix && !defined[prefix] {
-				if err := c.createTermDefinition(context, prefix, defined, false); err != nil {
+				if err := c.options.work.spend(workPerReference); err != nil {
+					return "", err
+				}
+				if err := c.createTermDefinition(context, prefix, defined, overrideProtected); err != nil {
 					return "", err
 				}
 			}
@@ -1165,9 +1378,9 @@ func (c *Context) ExpandIri(value string, relative bool, vocab bool, context map
 		// If active context contains a term definition for prefix, return the result of concatenating
 		// the IRI mapping associated with prefix and suffix.
 		termDef, hasPrefix := c.TermDefinitions[prefix]
-		if hasPrefix && termDef.ID != "" && termDef.Prefix != nil && *termDef.Prefix {
-			return termDef.ID + suffix, nil
-		} else if IsAbsoluteIri(value) {
+		if hasPrefix && termDef != nil && termDef.ID != "" && termDef.Prefix != nil && *termDef.Prefix {
+			return c.options.work.concat(termDef.ID, suffix), nil
+		} else if c.options.work.isAbsoluteIri(value) {
 			// Otherwise, if the value has the form of an absolute IRI, return it
 			return value, nil
 		}
@@ -1176,7 +1389,7 @@ func (c *Context) ExpandIri(value string, relative bool, vocab bool, context map
 
 	// 5)
 	if vocabValue := c.Values.Vocab; vocab && vocabValue != nil {
-		return *vocabValue + value, nil
+		return c.options.work.concat(*vocabValue, value), nil
 	} else if relative {
 		// 6)
 		baseValue := c.Values.Base
@@ -1187,8 +1400,8 @@ func (c *Context) ExpandIri(value string, relative bool, vocab bool, context map
 		} else {
 			base = ""
 		}
-		return Resolve(base, value), nil
-	} else if context != nil && IsRelativeIri(value) {
+		return c.options.work.resolve(base, value), nil
+	} else if context != nil && c.options.work.isRelativeIri(value) {
 		return "", NewJsonLdError(InvalidIRIMapping, "not an absolute IRI: "+value)
 	}
 	// 7)
@@ -1211,6 +1424,9 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 	}
 
 	inverseCtx := c.GetInverse()
+	if err := c.options.work.spend(workPerKey + textWork(len(iri)+len(c.Values.Language))); err != nil {
+		return "", err
+	}
 
 	// term is a keyword, force relativeToVocab to True
 	if IsKeyword(iri) {
@@ -1303,7 +1519,7 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 					containers = append(containers, "@list")
 				}
 
-				list := valueList.([]interface{})
+				list, _ := valueList.([]interface{})
 
 				var commonType string
 				var commonLanguage string
@@ -1313,6 +1529,15 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 				}
 
 				for _, item := range list {
+					itemLength := 0
+					if itemMap, isMap := item.(map[string]interface{}); isMap {
+						language, _ := itemMap["@language"].(string)
+						itemLength = len(language)
+					}
+					if err := c.options.work.spend(textWork(itemLength)); err != nil {
+						return "", err
+					}
+
 					// 2.6.4.1)
 					itemLanguage := "@none"
 					itemType := "@none"
@@ -1329,9 +1554,15 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 								itemLanguage = fmt.Sprintf("_%s", dirVal)
 							}
 						} else if hasLang {
-							itemLanguage = langVal.(string)
+							var isString bool
+							if itemLanguage, isString = langVal.(string); !isString {
+								return "", NewJsonLdError(InvalidLanguageTaggedString, "@language value must be a string")
+							}
 						} else if typeVal, hasType := itemMap["@type"]; hasType {
-							itemType = typeVal.(string)
+							var isString bool
+							if itemType, isString = typeVal.(string); !isString {
+								return "", NewJsonLdError(InvalidTypeValue, "@type value must be a string")
+							}
 						} else {
 							itemLanguage = "@null"
 						}
@@ -1383,14 +1614,20 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 						if dir, hasDir := valueMap["@direction"]; hasDir {
 							typeLanguageValue = fmt.Sprintf("%s_%s", langVal, dir)
 						} else {
-							typeLanguageValue = langVal.(string)
+							var isString bool
+							if typeLanguageValue, isString = langVal.(string); !isString {
+								return "", NewJsonLdError(InvalidLanguageTaggedString, "@language value must be a string")
+							}
 						}
 					} else if dir, hasDir := valueMap["@direction"]; hasDir && !hasIndex {
 						typeLanguageValue = fmt.Sprintf("_%s", dir)
 					} else if typeVal, hasType := valueMap["@type"]; hasType {
 						// 2.7.1.2)
 						typeLanguage = "@type"
-						typeLanguageValue = typeVal.(string)
+						var isString bool
+						if typeLanguageValue, isString = typeVal.(string); !isString {
+							return "", NewJsonLdError(InvalidTypeValue, "@type value must be a string")
+						}
 					}
 				} else {
 					// 2.7.2)
@@ -1433,13 +1670,17 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 				}
 
 				// 2.12.1)
-				result, err := c.CompactIri(idVal.(string), nil, true, false)
+				idStr, isString := idVal.(string)
+				if !isString {
+					return "", NewJsonLdError(InvalidIDValue, "value of @id must be a string")
+				}
+				result, err := c.CompactIri(idStr, nil, true, false)
 				if err != nil {
 					return "", err
 				}
 				resultVal, hasResult := c.TermDefinitions[result]
 				check := false
-				if hasResult {
+				if hasResult && resultVal != nil {
 					resultIDVal, hasResultID := resultVal.ID, resultVal.ID != ""
 					check = hasResultID && idVal == resultIDVal
 				}
@@ -1496,18 +1737,16 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 
 	// 5)
 	partialMatches := make([]FastCurieEntry, 0)
-	iriMap := c.fastCurieMap
 	// check for partial matches of against `iri`, which means look until
 	// iri.length - 1, not full length
-	maxPartialLength := len(iri) - 1
-	for i := 0; i < maxPartialLength; i++ {
-		iriAny, ok := iriMap[string(iri[i])]
-		if !ok {
+	if err := c.options.work.spend(len(c.curieLengths) * scanWork(len(iri))); err != nil {
+		return "", err
+	}
+	for _, length := range c.curieLengths {
+		if length >= len(iri) {
 			break
 		}
-		iriMap = iriAny.(map[string]interface{})
-		if arrAny, ok := iriMap[""]; ok {
-			entry := arrAny.([]FastCurieEntry)[0]
+		if entry, ok := c.fastCurieMap[iri[:length]]; ok {
 			partialMatches = append(partialMatches, entry)
 		}
 	}
@@ -1516,7 +1755,7 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 		entry := partialMatches[i]
 		for _, term := range entry.terms {
 			termDefinitionAny, ok := c.TermDefinitions[term]
-			if !ok {
+			if !ok || termDefinitionAny == nil {
 				continue
 			}
 
@@ -1524,11 +1763,11 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 			// 1. it has no mapping, OR
 			// 2. value is null, which means we're not compacting an @value, AND
 			//   the mapping matches the IRI
-			curie := term + ":" + iri[len(entry.iri):]
+			curie := c.options.work.concat(term, ":", iri[len(entry.iri):])
 			prefix := termDefinitionAny.Prefix
 			curieMapping, hasCurie := c.TermDefinitions[curie]
 
-			isUsableCurie := prefix != nil && *prefix && (!hasCurie || value == nil && curieMapping.ID == iri)
+			isUsableCurie := prefix != nil && *prefix && (!hasCurie || value == nil && curieMapping != nil && curieMapping.ID == iri)
 
 			// select curie if it is shorter or the same length but lexicographically
 			// less than the current choice
@@ -1544,10 +1783,13 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 
 	// If iri could be confused with a compact IRI using a term in this context,
 	// signal an error
+	if err := c.options.work.spend(len(c.TermDefinitions)); err != nil {
+		return "", err
+	}
 	for term, td := range c.TermDefinitions {
 		if td != nil {
 			prefix := td.Prefix
-			if prefix != nil && *prefix && strings.HasPrefix(iri, term+":") {
+			if prefix != nil && *prefix && len(iri) > len(term) && iri[len(term)] == ':' && strings.HasPrefix(iri, term) {
 				return "", NewJsonLdError(IRIConfusedWithPrefix, fmt.Sprintf("Absolute IRI %s confused with prefix %s", iri, term))
 			}
 		}
@@ -1555,7 +1797,7 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 
 	// compact IRI relative to base
 	if !relativeToVocab {
-		return RemoveBase(c.Values.Base, iri), nil
+		return c.options.work.removeBase(c.Values.Base, iri), nil
 	}
 
 	// return IRI as is
@@ -1601,6 +1843,8 @@ func (c *Context) GetInverse() map[string]interface{} {
 
 	// 1)
 	c.inverse = make(map[string]interface{})
+	c.fastCurieMap = make(map[string]FastCurieEntry)
+	c.curieLengths = nil
 
 	// 2)
 	defaultLanguage := "@none"
@@ -1610,11 +1854,14 @@ func (c *Context) GetInverse() map[string]interface{} {
 
 	// create term selections for each mapping in the context, ordered by
 	// shortest and then lexicographically least
+	// when the limit is exceeded, CompactIri returns the error and doesn't use the incomplete result
+	if c.options.work.spend(workPerInverseTerm*len(c.TermDefinitions)) != nil {
+		return c.inverse
+	}
 	terms := GetKeys(c.TermDefinitions)
 	sort.Sort(ShortestLeast(terms))
 
-	// variables for building fast CURIE map
-	irisToTerms := make(map[string][]string, 0)
+	hasLength := make(map[int]bool)
 
 	for _, term := range terms {
 		definition := c.TermDefinitions[term]
@@ -1629,6 +1876,7 @@ func (c *Context) GetInverse() map[string]interface{} {
 			containerJoin = "@none" // see Ruby, as_set?
 		} else {
 			container := definition.Container
+			_ = c.options.work.spend(2 * len(container))
 			strList := make([]string, len(container))
 			copy(strList, container)
 			sort.Strings(strList)
@@ -1647,25 +1895,15 @@ func (c *Context) GetInverse() map[string]interface{} {
 			containerMap = make(map[string]interface{})
 			c.inverse[iri] = containerMap
 
-			if !isKeyword && !termHasColon {
-				// init IRI to term map and fast CURIE map
-				irisToTerms[iri] = []string{term}
-				entry := FastCurieEntry{iri: iri, terms: irisToTerms[iri]}
-				letter := string(iri[0])
-				if val, ok := c.fastCurieMap[letter]; ok {
-					arr := val.([]FastCurieEntry)
-					arr = append(arr, entry)
-					c.fastCurieMap[letter] = arr
-				} else {
-					c.fastCurieMap[letter] = []FastCurieEntry{entry}
+			if !isKeyword && !termHasColon && iri != "" {
+				c.fastCurieMap[iri] = FastCurieEntry{iri: iri, terms: []string{term}}
+				if !hasLength[len(iri)] {
+					hasLength[len(iri)] = true
+					c.curieLengths = append(c.curieLengths, len(iri))
 				}
 			}
 		} else {
 			containerMap = containerMapVal.(map[string]interface{})
-			if !isKeyword && !termHasColon {
-				// add IRI to term match
-				irisToTerms[iri] = append(irisToTerms[iri], term)
-			}
 		}
 
 		// 3.6 + 3.7)
@@ -1684,6 +1922,9 @@ func (c *Context) GetInverse() map[string]interface{} {
 		}
 
 		langVal, hasLang := definition.Language, definition.HasLanguage
+		if langVal != nil {
+			_ = c.options.work.spend(textWork(len(*langVal)))
+		}
 		dirVal, hasDir := definition.Direction, definition.HasDirection
 		typeVal := definition.Type
 
@@ -1782,46 +2023,10 @@ func (c *Context) GetInverse() map[string]interface{} {
 		}
 	}
 
-	// build fast CURIE map
-	for key := range c.fastCurieMap {
-		buildIriMap(c.fastCurieMap, key, 1)
-	}
+	sort.Ints(c.curieLengths)
 
 	// 4)
 	return c.inverse
-}
-
-// buildIriMap runs a recursive algorithm to build a lookup map for quickly finding
-// potential CURIEs.
-//
-// iriMap is the map to build.
-// key is the current key in the map to work on.
-// idx is the index into the IRI to compare.
-func buildIriMap(iriMap map[string]interface{}, key string, idx int) {
-	entries := iriMap[key].([]FastCurieEntry)
-	next := make(map[string]interface{}, 0)
-	iriMap[key] = next
-
-	for _, entry := range entries {
-		letter := ""
-		iri := entry.iri
-		if idx < len(iri) {
-			letter = string(iri[idx])
-		}
-		if val, ok := next[letter]; ok {
-			arr := val.([]FastCurieEntry)
-			arr = append(arr, entry)
-			next[letter] = arr
-		} else {
-			next[letter] = []FastCurieEntry{entry}
-		}
-	}
-	for key := range next {
-		if key == "" {
-			continue
-		}
-		buildIriMap(next, key, idx+1)
-	}
 }
 
 // SelectTerm picks the preferred compaction term from the inverse context entry.
@@ -1877,6 +2082,8 @@ func (c *Context) GetContainer(property string) []string {
 func (c *Context) HasContainerMapping(property string, val string) bool {
 	td, ok := c.TermDefinitions[property]
 	if ok && td != nil && td.Container != nil {
+		// the list can have repeated values
+		_ = c.options.work.spend(len(td.Container) / 8)
 		for _, container := range td.Container {
 			if container == val {
 				return true

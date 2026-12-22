@@ -16,13 +16,15 @@
 
 // This package transforms JSON data in UTF-8 according to:
 // https://tools.ietf.org/html/draft-rundgren-json-canonicalization-scheme-02
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package jsoncanonicalizer
 
 import (
-	"container/list"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -272,40 +274,28 @@ func Transform(jsonData []byte) (result []byte, e error) {
 		return arrayData.String()
 	}
 
-	lexicographicallyPrecedes := func(sortKey []uint16, e *list.Element) bool {
+	lexicographicallyPrecedes := func(sortKey []uint16, oldSortKey []uint16) bool {
 		// Find the minimum length of the sortKeys
-		oldSortKey := e.Value.(nameValueType).sortKey
 		minLength := len(oldSortKey)
 		if minLength > len(sortKey) {
 			minLength = len(sortKey)
 		}
 		for q := 0; q < minLength; q++ {
 			diff := int(sortKey[q]) - int(oldSortKey[q])
-			if diff < 0 {
-				// Smaller => Precedes
-				return true
-			} else if diff > 0 {
-				// Bigger => No match
-				return false
+			if diff != 0 {
+				// Smaller => Precedes, Bigger => No match
+				return diff < 0
 			}
 			// Still equal => Continue
 		}
 		// The sortKeys compared equal up to minLength
-		if len(sortKey) < len(oldSortKey) {
-			// Shorter => Precedes
-			return true
-		}
-		if len(sortKey) == len(oldSortKey) {
-			setError("Duplicate key: " + e.Value.(nameValueType).name)
-		}
-		// Longer => No match
-		return false
+		// Shorter => Precedes, Longer => No match
+		return len(sortKey) < len(oldSortKey)
 	}
 
 	parseObject = func() string {
-		nameValueList := list.New()
+		var nameValueList []nameValueType
 		var next = false
-	CoreLoop:
 		for globalError == nil && testNextNonWhiteSpaceChar() != '}' {
 			if next {
 				scanFor(',')
@@ -321,19 +311,15 @@ func Transform(jsonData []byte) (result []byte, e error) {
 			// In the Go case the transformation is UTF-8 => UTF-32 => UTF-16
 			sortKey := utf16.Encode([]rune(rawUTF8))
 			scanFor(':')
-			nameValue := nameValueType{rawUTF8, sortKey, parseElement()}
-			for e := nameValueList.Front(); e != nil; e = e.Next() {
-				// Check if the key is smaller than a previous key
-				if lexicographicallyPrecedes(sortKey, e) {
-					// Precedes => Insert before and exit sorting
-					nameValueList.InsertBefore(nameValue, e)
-					continue CoreLoop
-				}
-				// Continue searching for a possibly succeeding sortKey
-				// (which is straightforward since the list is ordered)
+			nameValueList = append(nameValueList, nameValueType{rawUTF8, sortKey, parseElement()})
+		}
+		sort.Slice(nameValueList, func(i, j int) bool {
+			return lexicographicallyPrecedes(nameValueList[i].sortKey, nameValueList[j].sortKey)
+		})
+		for i := 1; i < len(nameValueList); i++ {
+			if !lexicographicallyPrecedes(nameValueList[i-1].sortKey, nameValueList[i].sortKey) {
+				setError("Duplicate key: " + nameValueList[i].name)
 			}
-			// The sortKey is either the first or is succeeding all previous sortKeys
-			nameValueList.PushBack(nameValue)
 		}
 		// Scan away '}'
 		scan()
@@ -341,12 +327,11 @@ func Transform(jsonData []byte) (result []byte, e error) {
 		var objectData strings.Builder
 		objectData.WriteByte('{')
 		next = false
-		for e := nameValueList.Front(); e != nil; e = e.Next() {
+		for _, nameValue := range nameValueList {
 			if next {
 				objectData.WriteByte(',')
 			}
 			next = true
-			nameValue := e.Value.(nameValueType)
 			objectData.WriteString(decorateString(nameValue.name))
 			objectData.WriteByte(':')
 			objectData.WriteString(nameValue.value)

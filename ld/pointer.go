@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -50,6 +52,7 @@ func jsonPointerChild(opts *JsonLdOptions, parent string, token string) string {
 	if opts == nil || opts.ExpandedElementHandler == nil {
 		return ""
 	}
+	_ = opts.work.spend(textWork(len(parent) + len(token))) // the next step of the expansion returns the error
 	return parent + "/" + escapeJSONPointerToken(token)
 }
 
@@ -65,6 +68,7 @@ func jsonPointerIndex(opts *JsonLdOptions, parent string, index int) string {
 	if opts == nil || opts.ExpandedElementHandler == nil {
 		return ""
 	}
+	_ = opts.work.spend(textWork(len(parent)))
 	return parent + "/" + strconv.Itoa(index)
 }
 

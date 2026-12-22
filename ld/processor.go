@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -32,13 +34,19 @@ func NewJsonLdProcessor() *JsonLdProcessor { //nolint:stylecheck
 // Compact operation compacts the given input using the context according to the steps
 // in the Compaction algorithm: http://www.w3.org/TR/json-ld-api/#compaction-algorithm
 func (jldp *JsonLdProcessor) Compact(input interface{}, context interface{},
-	opts *JsonLdOptions) (map[string]interface{}, error) {
+	opts *JsonLdOptions) (result map[string]interface{}, err error) {
 
 	if opts == nil {
 		opts = NewJsonLdOptions("")
 	} else {
 		opts = opts.Copy()
 	}
+	opts.startWork()
+	defer func() {
+		if err = opts.work.result(err); err != nil {
+			result = nil
+		}
+	}()
 
 	if inputStr, isString := input.(string); isString && opts.Base == "" {
 		opts.Base = inputStr
@@ -67,7 +75,7 @@ func (jldp *JsonLdProcessor) Compact(input interface{}, context interface{},
 	}
 
 	// 8)
-	api := NewJsonLdApi()
+	api := &JsonLdApi{work: opts.work}
 	compacted, err := api.Compact(activeCtx, "", expanded, opts.CompactArrays)
 	if err != nil {
 		return nil, err
@@ -104,13 +112,19 @@ func (jldp *JsonLdProcessor) Compact(input interface{}, context interface{},
 
 // Expand operation expands the given input according to the steps in the Expansion algorithm:
 // http://www.w3.org/TR/json-ld-api/#expansion-algorithm
-func (jldp *JsonLdProcessor) Expand(input interface{}, opts *JsonLdOptions) ([]interface{}, error) {
+func (jldp *JsonLdProcessor) Expand(input interface{}, opts *JsonLdOptions) (result []interface{}, err error) {
 
 	if opts == nil {
 		opts = NewJsonLdOptions("")
 	} else {
 		opts = opts.Copy()
 	}
+	opts.startWork()
+	defer func() {
+		if err = opts.work.result(err); err != nil {
+			result = nil
+		}
+	}()
 
 	return jldp.expand(input, opts)
 }
@@ -175,7 +189,7 @@ func (jldp *JsonLdProcessor) expand(input interface{}, opts *JsonLdOptions) ([]i
 	}
 
 	// 6)
-	api := NewJsonLdApi()
+	api := &JsonLdApi{work: opts.work}
 	expanded, err := api.Expand(activeCtx, "", input, opts, false, nil)
 	if err != nil {
 		return nil, err
@@ -206,13 +220,19 @@ func (jldp *JsonLdProcessor) expand(input interface{}, opts *JsonLdOptions) ([]i
 // Flatten operation flattens the given input and compacts it using the passed context
 // according to the steps in the Flattening algorithm:
 // http://www.w3.org/TR/json-ld-api/#flattening-algorithm
-func (jldp *JsonLdProcessor) Flatten(input interface{}, context interface{}, opts *JsonLdOptions) (interface{}, error) {
+func (jldp *JsonLdProcessor) Flatten(input interface{}, context interface{}, opts *JsonLdOptions) (result interface{}, err error) {
 
 	if opts == nil {
 		opts = NewJsonLdOptions("")
 	} else {
 		opts = opts.Copy()
 	}
+	opts.startWork()
+	defer func() {
+		if err = opts.work.result(err); err != nil {
+			result = nil
+		}
+	}()
 
 	if inputStr, isString := input.(string); isString && opts.Base == "" {
 		opts.Base = inputStr
@@ -238,7 +258,7 @@ func (jldp *JsonLdProcessor) Flatten(input interface{}, context interface{}, opt
 		"@default": make(map[string]interface{}),
 	}
 	// 2)
-	api := NewJsonLdApi()
+	api := &JsonLdApi{work: opts.work}
 	issuer := NewIdentifierIssuer("_:b")
 	if _, err = api.GenerateNodeMap(expanded, nodeMap, "@default", issuer, nil, "", nil); err != nil {
 		return nil, err
@@ -322,13 +342,19 @@ func (jldp *JsonLdProcessor) Flatten(input interface{}, context interface{}, opt
 // frame: The frame to use when re-arranging the data of input; either in the form of an JSON object or as IRI.
 //
 // Returns the framed JSON-LD document.
-func (jldp *JsonLdProcessor) Frame(input interface{}, frame interface{}, opts *JsonLdOptions) (map[string]interface{}, error) {
+func (jldp *JsonLdProcessor) Frame(input interface{}, frame interface{}, opts *JsonLdOptions) (result map[string]interface{}, err error) {
 
 	if opts == nil {
 		opts = NewJsonLdOptions("")
 	} else {
 		opts = opts.Copy()
 	}
+	opts.startWork()
+	defer func() {
+		if err = opts.work.result(err); err != nil {
+			result = nil
+		}
+	}()
 
 	if inputStr, isString := input.(string); isString && opts.Base == "" {
 		opts.Base = inputStr
@@ -359,7 +385,7 @@ func (jldp *JsonLdProcessor) Frame(input interface{}, frame interface{}, opts *J
 
 	// 4. Set context to the value of @context from frame, if it exists, or to a new empty
 	// context, otherwise.
-	api := NewJsonLdApi()
+	api := &JsonLdApi{work: opts.work}
 
 	// FIXME should look for aliases of @graph
 	_, graphInFrame := frame.(map[string]interface{})["@graph"]
@@ -433,13 +459,19 @@ var rdfSerializers = map[string]RDFSerializer{
 // [useRdfType] true to use rdf:type, false to use @type (default: false).
 // [useNativeTypes] true to convert XSD types into native types (boolean, integer, double),
 // false not to (default: true).
-func (jldp *JsonLdProcessor) FromRDF(dataset interface{}, opts *JsonLdOptions) (interface{}, error) {
+func (jldp *JsonLdProcessor) FromRDF(dataset interface{}, opts *JsonLdOptions) (result interface{}, err error) {
 
 	if opts == nil {
 		opts = NewJsonLdOptions("")
 	} else {
 		opts = opts.Copy()
 	}
+	opts.startWork()
+	defer func() {
+		if err = opts.work.result(err); err != nil {
+			result = nil
+		}
+	}()
 
 	// handle non specified serializer case
 	if _, isString := dataset.(string); opts.Format == "" && isString {
@@ -464,7 +496,7 @@ func (jldp *JsonLdProcessor) fromRDF(input interface{}, opts *JsonLdOptions, ser
 	}
 
 	// convert from RDF
-	api := NewJsonLdApi()
+	api := &JsonLdApi{work: opts.work}
 	rval, err := api.FromRDF(dataset, opts)
 	if err != nil {
 		return nil, err
@@ -492,20 +524,26 @@ func (jldp *JsonLdProcessor) fromRDF(input interface{}, opts *JsonLdOptions, ser
 //
 // [base] the base IRI to use.
 // [format] the format to use to output a string: 'application/n-quads' for N-Quads (default).
-func (jldp *JsonLdProcessor) ToRDF(input interface{}, opts *JsonLdOptions) (interface{}, error) {
+func (jldp *JsonLdProcessor) ToRDF(input interface{}, opts *JsonLdOptions) (result interface{}, err error) {
 
 	if opts == nil {
 		opts = NewJsonLdOptions("")
 	} else {
 		opts = opts.Copy()
 	}
+	opts.startWork()
+	defer func() {
+		if err = opts.work.result(err); err != nil {
+			result = nil
+		}
+	}()
 
 	expandedInput, err := jldp.expand(input, opts)
 	if err != nil {
 		return nil, err
 	}
 
-	api := NewJsonLdApi()
+	api := &JsonLdApi{work: opts.work}
 	dataset, err := api.ToRDF(expandedInput, opts)
 	if err != nil {
 		return nil, err
@@ -543,13 +581,19 @@ func (jldp *JsonLdProcessor) ToRDF(input interface{}, opts *JsonLdOptions) (inte
 // Normalize RDF dataset normalization on the given input. The input is
 // JSON-LD unless the 'inputFormat' option is used. The output is an RDF
 // dataset unless the 'format' option is used.
-func (jldp *JsonLdProcessor) Normalize(input interface{}, opts *JsonLdOptions) (interface{}, error) {
+func (jldp *JsonLdProcessor) Normalize(input interface{}, opts *JsonLdOptions) (result interface{}, err error) {
 
 	if opts == nil {
 		opts = NewJsonLdOptions("")
 	} else {
 		opts = opts.Copy()
 	}
+	opts.startWork()
+	defer func() {
+		if err = opts.work.result(err); err != nil {
+			result = nil
+		}
+	}()
 
 	if opts.Algorithm != AlgorithmURDNA2015 && opts.Algorithm != AlgorithmURGNA2012 {
 		return nil, NewJsonLdError(InvalidInput, fmt.Sprintf("Unknown normalization algorithm: %s",
@@ -573,9 +617,12 @@ func (jldp *JsonLdProcessor) Normalize(input interface{}, opts *JsonLdOptions) (
 		toRDFOpts := NewJsonLdOptions(opts.Base)
 		toRDFOpts.ProcessingMode = opts.ProcessingMode
 		toRDFOpts.SafeMode = opts.SafeMode
+		toRDFOpts.StrictRDF = opts.StrictRDF
 		toRDFOpts.Format = ""
 		// it's important to pass the original DocumentLoader. The default one will be used otherwise!
 		toRDFOpts.DocumentLoader = opts.DocumentLoader
+		toRDFOpts.MaxWork = opts.MaxWork
+		toRDFOpts.work = opts.work
 
 		datasetObj, err := jldp.ToRDF(input, toRDFOpts)
 		if err != nil {
@@ -584,6 +631,6 @@ func (jldp *JsonLdProcessor) Normalize(input interface{}, opts *JsonLdOptions) (
 		dataset = datasetObj.(*RDFDataset)
 	}
 
-	api := NewJsonLdApi()
+	api := &JsonLdApi{work: opts.work}
 	return api.Normalize(dataset, opts)
 }

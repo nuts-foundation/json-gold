@@ -29,6 +29,10 @@ import (
 func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element interface{},
 	compactArrays bool) (interface{}, error) {
 
+	if err := activeCtx.options.work.spend(workPerObject); err != nil {
+		return nil, err
+	}
+
 	if elementList, isList := element.([]interface{}); isList {
 		result := make([]interface{}, 0)
 		for _, item := range elementList {
@@ -134,6 +138,10 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 			}
 		}
 
+		if err := activeCtx.options.work.spend(workPerKey * len(elem)); err != nil {
+			return nil, err
+		}
+
 		// recursively process element keys in order
 		for _, expandedProperty := range GetOrderedKeys(elem) {
 			expandedValue := elem[expandedProperty]
@@ -150,7 +158,11 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 				compactedValues := make([]interface{}, 0)
 
 				for _, v := range Arrayify(expandedValue) {
-					cv, err := activeCtx.CompactIri(v.(string), nil, false, false)
+					id, isString := v.(string)
+					if !isString {
+						return nil, NewJsonLdError(InvalidIDValue, "value of @id must be a string")
+					}
+					cv, err := activeCtx.CompactIri(id, nil, false, false)
 					if err != nil {
 						return nil, err
 					}
@@ -179,7 +191,11 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 				compactedValues := make([]interface{}, 0)
 
 				for _, v := range Arrayify(expandedValue) {
-					cv, err := inputCtx.CompactIri(v.(string), nil, true, false)
+					typeStr, isString := v.(string)
+					if !isString {
+						return nil, NewJsonLdError(InvalidTypeValue, "@type value must be a string or array of strings")
+					}
+					cv, err := inputCtx.CompactIri(typeStr, nil, true, false)
 					if err != nil {
 						return nil, err
 					}
@@ -203,8 +219,14 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 
 			if expandedProperty == "@reverse" {
 
-				compactedObject, _ := api.Compact(activeCtx, "@reverse", expandedValue, compactArrays)
-				compactedValue := compactedObject.(map[string]interface{})
+				compactedObject, err := api.Compact(activeCtx, "@reverse", expandedValue, compactArrays)
+				if err != nil {
+					return nil, err
+				}
+				compactedValue, isMap := compactedObject.(map[string]interface{})
+				if !isMap {
+					return nil, NewJsonLdError(InvalidReverseValue, "@reverse value must be an object")
+				}
 
 				for _, property := range GetKeys(compactedValue) {
 					value := compactedValue[property]
@@ -232,7 +254,10 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 
 			if expandedProperty == "@preserve" {
 				// compact using activeProperty
-				compactedValue, _ := api.Compact(activeCtx, activeProperty, expandedValue, compactArrays)
+				compactedValue, err := api.Compact(activeCtx, activeProperty, expandedValue, compactArrays)
+				if err != nil {
+					return nil, err
+				}
 				if cva, isArray := compactedValue.([]interface{}); !(isArray && len(cva) == 0) {
 					AddValue(result, expandedProperty, compactedValue, false, false, true, false)
 				}
@@ -374,7 +399,9 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 					if isGraphContainer && (isIDContainer || isIndexContainer && IsSimpleGraph(expandedItemMap)) {
 						var mapObject map[string]interface{}
 						if v, present := nestResult[itemActiveProperty]; present {
-							mapObject = v.(map[string]interface{})
+							if mapObject, err = compactedObject(v); err != nil {
+								return nil, err
+							}
 						} else {
 							mapObject = make(map[string]interface{})
 							nestResult[itemActiveProperty] = mapObject
@@ -387,7 +414,9 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 						}
 						var mapKey string
 						if v, found := expandedItemMap[k]; found {
-							mapKey = v.(string)
+							if mapKey, err = compactedKey(v); err != nil {
+								return nil, err
+							}
 						} else {
 							mapKey, err = activeCtx.CompactIri("@none", nil, false, false)
 							if err != nil {
@@ -455,7 +484,9 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 
 					var mapObject map[string]interface{}
 					if v, present := nestResult[itemActiveProperty]; present {
-						mapObject = v.(map[string]interface{})
+						if mapObject, err = compactedObject(v); err != nil {
+							return nil, err
+						}
 					} else {
 						mapObject = make(map[string]interface{})
 						nestResult[itemActiveProperty] = mapObject
@@ -470,7 +501,9 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 							compactedItem = compactedItemValue
 						}
 						if v, found := expandedItemMap["@language"]; found {
-							mapKey = v.(string)
+							if mapKey, err = compactedKey(v); err != nil {
+								return nil, err
+							}
 						}
 					} else if isIndexContainer {
 
@@ -526,9 +559,14 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 						if err != nil {
 							return nil, err
 						}
-						compactedItemMap := compactedItem.(map[string]interface{})
+						compactedItemMap, err := compactedObject(compactedItem)
+						if err != nil {
+							return nil, err
+						}
 						if compactedItemValue, containsValue := compactedItemMap[idKey]; containsValue {
-							mapKey = compactedItemValue.(string)
+							if mapKey, err = compactedKey(compactedItemValue); err != nil {
+								return nil, err
+							}
 							delete(compactedItemMap, idKey)
 						} else {
 							mapKey = ""
@@ -539,7 +577,10 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 							return nil, err
 						}
 
-						compactedItemMap := compactedItem.(map[string]interface{})
+						compactedItemMap, err := compactedObject(compactedItem)
+						if err != nil {
+							return nil, err
+						}
 						var types []interface{}
 						if compactedItemValue, containsValue := compactedItemMap[typeKey]; containsValue {
 							var isArray bool
@@ -550,7 +591,9 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 
 							delete(compactedItemMap, typeKey)
 							if len(types) > 0 {
-								mapKey = types[0].(string)
+								if mapKey, err = compactedKey(types[0]); err != nil {
+									return nil, err
+								}
 								types = types[1:]
 							}
 						} else {
@@ -571,6 +614,10 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 						}
 
 						if len(types) > 0 {
+							// every type is compared with the others
+							if err := activeCtx.options.work.spend(len(types) * len(types) / 4); err != nil {
+								return nil, err
+							}
 							AddValue(compactedItemMap, typeKey, types, false, false, false, false)
 						}
 					}
@@ -600,10 +647,28 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 	return element, nil
 }
 
+// compactedObject returns an error if a value isn't an object, so it can't be in the map of a container.
+func compactedObject(value interface{}) (map[string]interface{}, error) {
+	if object, isObject := value.(map[string]interface{}); isObject {
+		return object, nil
+	}
+	return nil, NewJsonLdError(InvalidContainerMapping, "a value that isn't an object can't be in this container")
+}
+
+// compactedKey returns an error if a value can't be a key in the map of a container.
+func compactedKey(value interface{}) (string, error) {
+	if key, isString := value.(string); isString {
+		return key, nil
+	}
+	return "", NewJsonLdError(InvalidContainerMapping, "a key in a container must be a string")
+}
+
 // checkNestProperty ensures that the value of `@nest` in the term definition must
 // either be "@nest", or a term which resolves to "@nest".
 func (api *JsonLdApi) checkNestProperty(activeCtx *Context, nestProperty string) error {
-	if v, _ := activeCtx.ExpandIri(nestProperty, false, true, nil, nil); v != "@nest" {
+	if v, err := activeCtx.ExpandIri(nestProperty, false, true, nil, nil); err != nil {
+		return err
+	} else if v != "@nest" {
 		return NewJsonLdError(InvalidNestValue, "nested property must have an @nest value resolving to @nest")
 	}
 	return nil

@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -66,7 +68,11 @@ type JsonLdOptions struct { //nolint:stylecheck
 	Algorithm     string
 	UseNamespaces bool
 	OutputForm    string
-	SafeMode      bool
+	// SafeMode makes expansion return an error for a property that the context doesn't define.
+	SafeMode bool
+
+	// StrictRDF makes conversion to RDF return an error for a statement that can't be converted.
+	StrictRDF bool
 
 	// ExpandedElementHandler, when set, is called during expansion for each
 	// node object expansion keeps, with that object's JSON Pointer and the
@@ -75,6 +81,13 @@ type JsonLdOptions struct { //nolint:stylecheck
 	// Nil by default, and nil costs nothing: no pointer is built and no
 	// callback is made.
 	ExpandedElementHandler ElementHandler
+
+	// MaxWork limits the work of one operation of JsonLdProcessor. An operation that needs more returns
+	// ErrWorkLimitExceeded. Zero or less means no limit.
+	MaxWork int
+
+	// work is set by startWork in the options of a running operation
+	work *workCounter
 }
 
 // NewJsonLdOptions creates and returns new instance of JsonLdOptions with the given base.
@@ -100,6 +113,8 @@ func NewJsonLdOptions(base string) *JsonLdOptions { //nolint:stylecheck
 		UseNamespaces:         false,
 		OutputForm:            "",
 		SafeMode:              false,
+		StrictRDF:             false,
+		MaxWork:               DefaultMaxWork,
 	}
 }
 
@@ -127,6 +142,9 @@ func (opt *JsonLdOptions) Copy() *JsonLdOptions {
 		UseNamespaces:          opt.UseNamespaces,
 		OutputForm:             opt.OutputForm,
 		SafeMode:               opt.SafeMode,
+		StrictRDF:              opt.StrictRDF,
 		ExpandedElementHandler: opt.ExpandedElementHandler,
+		MaxWork:                opt.MaxWork,
+		work:                   opt.work,
 	}
 }

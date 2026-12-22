@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -21,7 +23,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"unicode/utf8"
 )
 
 // Quad represents an RDF quad.
@@ -202,7 +203,10 @@ func (ds *RDFDataset) ParseContext(contextLike interface{}, opts *JsonLdOptions)
 	context := NewContext(nil, opts)
 
 	// Context will do our recursive parsing and initial IRI resolution
-	context, _ = context.Parse(contextLike)
+	context, err := context.Parse(contextLike)
+	if err != nil {
+		return err
+	}
 	// And then leak to us the potential 'prefixes'
 	prefixes := context.GetPrefixes(true)
 
@@ -224,18 +228,35 @@ var rest = NewIRI(RDFRest)
 var nilIRI = NewIRI(RDFNil)
 
 // GraphToRDF creates an array of RDF triples for the given graph.
+// It can't return an error, so the graph is left out if it can't be converted, for example if it has a JSON literal
+// without a canonical form. JsonLdApi.ToRDF returns the error in that case.
 func (ds *RDFDataset) GraphToRDF(graphName string, graph map[string]interface{}, issuer *IdentifierIssuer,
 	produceGeneralizedRdf bool) {
+	_ = ds.graphToRDF(graphName, graph, issuer, produceGeneralizedRdf, false, nil)
+}
+
+// graphToRDF is GraphToRDF with an error. If strict is true, that includes statements that can't be converted.
+func (ds *RDFDataset) graphToRDF(graphName string, graph map[string]interface{}, issuer *IdentifierIssuer,
+	produceGeneralizedRdf, strict bool, work *workCounter) error {
 	// 4.2)
 	triples := make([]*Quad, 0)
 	// 4.3)
 	for _, id := range GetKeys(graph) {
-		if IsRelativeIri(id) {
+		if err := work.spend(workPerObject + textWork(len(id))); err != nil {
+			return err
+		}
+		if work.isRelativeIri(id) {
+			if strict {
+				return withoutRDF("node", id)
+			}
 			continue
 		}
 
 		node := graph[id].(map[string]interface{})
 		for _, property := range GetOrderedKeys(node) {
+			if err := work.spend(workPerKey + textWork(len(property))); err != nil {
+				return err
+			}
 			var values []interface{}
 			// 4.3.2.1)
 			if property == "@type" {
@@ -246,9 +267,15 @@ func (ds *RDFDataset) GraphToRDF(graphName string, graph map[string]interface{},
 				continue
 			} else if strings.HasPrefix(property, "_:") && !produceGeneralizedRdf {
 				// 4.3.2.3)
+				if strict {
+					return withoutRDF("property", property)
+				}
 				continue
-			} else if IsRelativeIri(property) {
+			} else if work.isRelativeIri(property) {
 				// 4.3.2.4)
+				if strict {
+					return withoutRDF("property", property)
+				}
 				continue
 			} else {
 				values = node[property].([]interface{})
@@ -272,7 +299,11 @@ func (ds *RDFDataset) GraphToRDF(graphName string, graph map[string]interface{},
 
 			for _, item := range values {
 				var object Node
-				object, triples = objectToRDF(item, issuer, graphName, triples)
+				var err error
+				object, triples, err = objectToRDF(item, issuer, graphName, triples, strict, work)
+				if err != nil {
+					return err
+				}
 				if object != nil {
 					triples = append(triples, NewQuad(subject, predicate, object, graphName))
 				}
@@ -288,11 +319,26 @@ func (ds *RDFDataset) GraphToRDF(graphName string, graph map[string]interface{},
 	v := make(iriValidity)
 	sanitisedTriples := make([]*Quad, 0, len(triples))
 	for _, t := range triples {
+		if err := work.spend(v.validationWork(t)); err != nil {
+			return err
+		}
 		if v.validQuad(t) {
 			sanitisedTriples = append(sanitisedTriples, t)
+		} else if strict {
+			return withoutRDF("value of property", t.Predicate.GetValue())
 		}
 	}
 	ds.Graphs[graphName] = sanitisedTriples
+	return nil
+}
+
+// withoutRDF returns the error for a part of a document that can't be converted to RDF.
+func withoutRDF(kind, value string) error {
+	const maxLength = 100
+	if len(value) > maxLength {
+		value = value[:maxLength] + "..."
+	}
+	return NewJsonLdError(InvalidRDF, fmt.Sprintf("%s %q", kind, value))
 }
 
 // GetQuads returns a list of quads for the given graph
@@ -341,6 +387,27 @@ func (v iriValidity) validIRI(val string) bool {
 	ok := validIRI(val)
 	v[val] = ok
 	return ok
+}
+
+// validationWork returns the work to validate a quad with validQuad.
+func (v iriValidity) validationWork(q *Quad) int {
+	result := workPerObject
+	for _, node := range []Node{q.Subject, q.Predicate, q.Object, q.Graph} {
+		var iri string
+		switch n := node.(type) {
+		case IRI:
+			iri = n.Value
+		case Literal:
+			iri = n.Datatype
+			result += len(n.Language)
+		}
+		result += scanWork(len(iri))
+		if _, seen := v[iri]; !seen && strings.HasPrefix(iri, "http") {
+			// validIRI uses a regular expression, but not for longer values
+			result += 7 * len(iri)
+		}
+	}
+	return result
 }
 
 // invalidNode is InvalidNode with IRI results taken from v.
@@ -394,15 +461,14 @@ var (
 	onlyOnce     sync.Once
 )
 
-const maxURLRuneCount = 2083
 const minURLRuneCount = 3
 
-// IsURL check if the string is an URL.
+// IsURL check if the string is an URL. There is no limit to its length.
 func IsURL(str string) bool {
 	onlyOnce.Do(func() {
 		rxURL = regexp.MustCompile(URL)
 	})
-	if str == "" || utf8.RuneCountInString(str) >= maxURLRuneCount || len(str) <= minURLRuneCount || strings.HasPrefix(str, ".") {
+	if str == "" || len(str) <= minURLRuneCount || strings.HasPrefix(str, ".") {
 		return false
 	}
 	strTemp := str

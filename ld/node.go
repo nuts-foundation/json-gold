@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -234,16 +236,35 @@ func RdfToObject(n Node, useNativeTypes bool) (map[string]interface{}, error) {
 }
 
 // objectToRDF converts a JSON-LD value object to an RDF literal or a JSON-LD string or
-// node object to an RDF resource.
-func objectToRDF(item interface{}, issuer *IdentifierIssuer, graphName string, triples []*Quad) (Node, []*Quad) {
+// node object to an RDF resource. The result is nil if there is no RDF for it, or an error if strict is true.
+func objectToRDF(item interface{}, issuer *IdentifierIssuer, graphName string, triples []*Quad, strict bool, work *workCounter) (Node, []*Quad, error) {
+	if err := work.spend(workPerObject); err != nil {
+		return nil, nil, err
+	}
+
 	// convert value object to RDF
 	if IsValue(item) {
 		itemMap := item.(map[string]interface{})
 		value := itemMap["@value"]
 		datatype := itemMap["@type"]
 
-		if datatype == "@json" {
-			datatype = RDFJSONLiteral
+		if text, isString := value.(string); datatype == RDFJSONLiteral && isString {
+			// The text has the lexical form already, but this was canonicalized before, so the result stays the same.
+			// Only an object or array can be canonicalized, as JSON text.
+			if err := checkJSONText(text, work); err != nil {
+				return nil, nil, err
+			}
+			canonicalJSON, err := jsoncanonicalizer.Transform([]byte(text))
+			if err != nil {
+				return nil, nil, NewJsonLdError(InvalidValueObjectValue, fmt.Errorf("invalid JSON literal: %w", err))
+			}
+			return NewLiteral(string(canonicalJSON), RDFJSONLiteral, ""), triples, nil
+		} else if datatype == "@json" || datatype == RDFJSONLiteral {
+			canonicalJSON, err := canonicalizeJSON(value, work)
+			if err != nil {
+				return nil, nil, err
+			}
+			return NewLiteral(canonicalJSON, RDFJSONLiteral, ""), triples, nil
 		}
 
 		// convert to XSD datatypes as appropriate
@@ -273,85 +294,130 @@ func objectToRDF(item interface{}, issuer *IdentifierIssuer, graphName string, t
 			// convert to XSD datatype
 			if isBool {
 				if datatype == nil {
-					return NewLiteral(strconv.FormatBool(booleanVal), XSDBoolean, ""), triples
+					return NewLiteral(strconv.FormatBool(booleanVal), XSDBoolean, ""), triples, nil
 				} else {
-					return NewLiteral(strconv.FormatBool(booleanVal), datatypeStr, ""), triples
+					return NewLiteral(strconv.FormatBool(booleanVal), datatypeStr, ""), triples, nil
 				}
 			} else if (isFloat && !isInteger) || XSDDouble == datatypeStr {
 				canonicalDouble := GetCanonicalDouble(floatVal)
 				if datatype == nil {
-					return NewLiteral(canonicalDouble, XSDDouble, ""), triples
+					return NewLiteral(canonicalDouble, XSDDouble, ""), triples, nil
 				} else {
-					return NewLiteral(canonicalDouble, datatypeStr, ""), triples
+					return NewLiteral(canonicalDouble, datatypeStr, ""), triples, nil
 				}
 			} else {
 				if datatype == nil {
-					return NewLiteral(fmt.Sprintf("%d", int64(floatVal)), XSDInteger, ""), triples
+					return NewLiteral(fmt.Sprintf("%d", int64(floatVal)), XSDInteger, ""), triples, nil
 				} else {
-					return NewLiteral(fmt.Sprintf("%d", int64(floatVal)), datatype.(string), ""), triples
-				}
-			}
-		} else if langVal, hasLang := itemMap["@language"]; hasLang {
-			if datatype == nil {
-				return NewLiteral(value.(string), RDFLangString, langVal.(string)), triples
-			} else {
-				return NewLiteral(value.(string), datatype.(string), langVal.(string)), triples
-			}
-		} else {
-			if datatype == nil {
-				return NewLiteral(value.(string), XSDString, ""), triples
-			} else {
-				if datatype != RDFJSONLiteral {
-					return NewLiteral(value.(string), datatype.(string), ""), triples
-				} else {
-					var jsonLiteralValByte []byte
-					switch v := value.(type) {
-					case string:
-						jsonLiteralValByte = []byte(v)
-					case map[string]interface{}:
-						byteVal, err := json.Marshal(v)
-						if err != nil {
-							return NewLiteral("JSON Marshal error "+err.Error(), datatype.(string), ""), triples
-						}
-
-						jsonLiteralValByte = byteVal
-					}
-
-					canonicalJSON, err := jsoncanonicalizer.Transform(jsonLiteralValByte)
-					if err != nil {
-						return NewLiteral("JSON Canonicalization error "+err.Error(), datatype.(string), ""), triples
-					}
-
-					return NewLiteral(string(canonicalJSON), datatype.(string), ""), triples
+					return NewLiteral(fmt.Sprintf("%d", int64(floatVal)), datatype.(string), ""), triples, nil
 				}
 			}
 		}
+
+		text, isString := value.(string)
+		if !isString {
+			return nil, nil, NewJsonLdError(InvalidValueObjectValue, "@value must be a string, number, boolean or null")
+		}
+		if langVal, hasLang := itemMap["@language"]; hasLang {
+			language, isString := langVal.(string)
+			if !isString {
+				return nil, nil, NewJsonLdError(InvalidLanguageTaggedString, "@language value must be a string")
+			}
+			if datatype == nil {
+				datatypeStr = RDFLangString
+			}
+			return NewLiteral(text, datatypeStr, language), triples, nil
+		} else if datatype == nil {
+			datatypeStr = XSDString
+		}
+		return NewLiteral(text, datatypeStr, ""), triples, nil
 	} else if IsList(item) {
 		// if item is a list object, initialize list_results as an empty array,
 		// and object to the result of the List Conversion algorithm, passing
 		// the value associated with the @list key from item and list_results.
-		return parseList(item.(map[string]interface{})["@list"].([]interface{}), issuer, graphName, triples)
+		return parseList(item.(map[string]interface{})["@list"].([]interface{}), issuer, graphName, triples, strict, work)
 	} else {
 		// convert string/node object to RDF
 		var id string
 		if itemMap, isMap := item.(map[string]interface{}); isMap {
 			id = itemMap["@id"].(string)
-			if IsRelativeIri(id) {
-				return nil, triples
+			if work.isRelativeIri(id) {
+				if strict {
+					return nil, nil, withoutRDF("reference to node", id)
+				}
+				return nil, triples, nil
 			}
 		} else {
 			id = item.(string)
 		}
 		if strings.Index(id, "_:") == 0 {
 			// NOTE: once again no need to rename existing blank nodes
-			return NewBlankNode(id), triples
+			return NewBlankNode(id), triples, nil
 		} else {
-			return NewIRI(id), triples
+			return NewIRI(id), triples, nil
 		}
 	}
 }
 
-func parseList(list []interface{}, issuer *IdentifierIssuer, graphName string, triples []*Quad) (Node, []*Quad) {
+// maxJSONDepth is how deep the JSON text of a literal can be nested. The JSON decoder of Go has the same limit.
+const maxJSONDepth = 10_000
+
+// checkJSONText counts the work to canonicalize a JSON text, and returns an error if it is nested too deep.
+func checkJSONText(text string, work *workCounter) error {
+	if err := work.spend(2 * len(text)); err != nil {
+		return err
+	}
+	depth := jsonTextDepth(text)
+	if depth > maxJSONDepth {
+		return NewJsonLdError(InvalidValueObjectValue,
+			fmt.Sprintf("invalid JSON literal: nested deeper than %d levels", maxJSONDepth))
+	}
+	// the result of every object and array is copied into the one that contains it
+	return work.spend(depth * scanWork(len(text)))
+}
+
+// jsonTextDepth returns how deep the objects and arrays in a JSON text are nested. The text can be invalid.
+func jsonTextDepth(text string) int {
+	depth, deepest := 0, 0
+	inString := false
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case inString && c == '\\':
+			i++ // skip the escaped character, which can be a quote
+		case c == '"':
+			inString = !inString
+		case inString:
+		case c == '[' || c == '{':
+			depth++
+			deepest = max(deepest, depth)
+		case c == ']' || c == '}':
+			depth--
+		}
+	}
+	return deepest
+}
+
+// canonicalizeJSON converts a JSON value to its canonical lexical form,
+// see https://www.rfc-editor.org/rfc/rfc8785
+func canonicalizeJSON(value interface{}, work *workCounter) (string, error) {
+	// the result of every object and array is copied into the one that contains it
+	size, depth := valueSize(value)
+	if err := work.spend(2*size + size*depth/64); err != nil {
+		return "", err
+	}
+	// jsoncanonicalizer only accepts objects and arrays, so put the value in an array
+	serialized, err := json.Marshal([]interface{}{value})
+	if err != nil {
+		return "", NewJsonLdError(InvalidValueObjectValue, fmt.Errorf("invalid JSON literal: %w", err))
+	}
+	canonical, err := jsoncanonicalizer.Transform(serialized)
+	if err != nil {
+		return "", NewJsonLdError(InvalidValueObjectValue, fmt.Errorf("invalid JSON literal: %w", err))
+	}
+	return string(canonical[1 : len(canonical)-1]), nil
+}
+
+func parseList(list []interface{}, issuer *IdentifierIssuer, graphName string, triples []*Quad, strict bool, work *workCounter) (Node, []*Quad, error) {
 
 	var res Node
 	var last interface{}
@@ -366,24 +432,31 @@ func parseList(list []interface{}, issuer *IdentifierIssuer, graphName string, t
 	subj := res
 
 	var obj Node
+	var err error
 	for i := 0; i < len(list)-1; i++ {
-		obj, triples = objectToRDF(list[i], issuer, graphName, triples)
+		obj, triples, err = objectToRDF(list[i], issuer, graphName, triples, strict, work)
+		if err != nil {
+			return nil, nil, err
+		}
 		next := NewBlankNode(issuer.GetId(""))
-		triples = append(triples,
-			NewQuad(subj, first, obj, graphName),
-			NewQuad(subj, rest, next, graphName),
-		)
+		if obj != nil {
+			triples = append(triples, NewQuad(subj, first, obj, graphName))
+		}
+		triples = append(triples, NewQuad(subj, rest, next, graphName))
 		subj = next
 	}
 
 	// tail of list
 	if last != nil {
-		obj, triples = objectToRDF(last, issuer, graphName, triples)
-		triples = append(triples,
-			NewQuad(subj, first, obj, graphName),
-			NewQuad(subj, rest, nilIRI, graphName),
-		)
+		obj, triples, err = objectToRDF(last, issuer, graphName, triples, strict, work)
+		if err != nil {
+			return nil, nil, err
+		}
+		if obj != nil {
+			triples = append(triples, NewQuad(subj, first, obj, graphName))
+		}
+		triples = append(triples, NewQuad(subj, rest, nilIRI, graphName))
 	}
 
-	return res, triples
+	return res, triples, nil
 }

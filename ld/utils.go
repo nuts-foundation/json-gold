@@ -11,12 +11,13 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/url"
 	"os"
 	"reflect"
@@ -49,6 +50,15 @@ func IsKeyword(key interface{}) bool {
 
 // DeepCompare returns true if v1 equals v2.
 func DeepCompare(v1 interface{}, v2 interface{}, listOrderMatters bool) bool {
+	return deepCompare(v1, v2, listOrderMatters, nil)
+}
+
+// deepCompare is DeepCompare with a limit. It returns false if the limit is exceeded.
+func deepCompare(v1 interface{}, v2 interface{}, listOrderMatters bool, work *workCounter) bool {
+	text, _ := v1.(string)
+	if work.spend(1+scanWork(len(text))) != nil {
+		return false
+	}
 	if v1 == nil {
 		return v2 == nil
 	} else if v2 == nil {
@@ -64,7 +74,7 @@ func DeepCompare(v1 interface{}, v2 interface{}, listOrderMatters bool) bool {
 			return false
 		}
 		for key, val1 := range m1 {
-			if val2, present := m2[key]; !present || !DeepCompare(val1, val2, listOrderMatters) {
+			if val2, present := m2[key]; !present || !deepCompare(val1, val2, listOrderMatters, work) {
 				return false
 			}
 		}
@@ -80,10 +90,10 @@ func DeepCompare(v1 interface{}, v2 interface{}, listOrderMatters bool) bool {
 			o1 := l1[i]
 			gotMatch := false
 			if listOrderMatters {
-				gotMatch = DeepCompare(o1, l2[i], listOrderMatters)
+				gotMatch = deepCompare(o1, l2[i], listOrderMatters, work)
 			} else {
 				for j := 0; j < len(l2); j++ {
-					if !alreadyMatched[j] && DeepCompare(o1, l2[j], listOrderMatters) {
+					if !alreadyMatched[j] && deepCompare(o1, l2[j], listOrderMatters, work) {
 						alreadyMatched[j] = true
 						gotMatch = true
 						break
@@ -95,37 +105,31 @@ func DeepCompare(v1 interface{}, v2 interface{}, listOrderMatters bool) bool {
 			}
 		}
 		return true
+	} else if isMap1 || isMap2 || isList1 || isList2 {
+		return false
 	} else {
-		if v1 != v2 {
-			// perform additional checks. If the client code sets UseNumber() property
-			// of json.Decoder to decode numbers (see https://golang.org/pkg/encoding/json/#Decoder.UseNumber ),
-			// simple comparison will fail.
-			return normalizeValue(v1) == normalizeValue(v2)
-		} else {
+		if v1 == v2 {
 			return true
 		}
+		// perform additional checks. If the client code sets UseNumber() property
+		// of json.Decoder to decode numbers (see https://golang.org/pkg/encoding/json/#Decoder.UseNumber ),
+		// simple comparison will fail.
+		float1, isFloat1 := floatValue(v1)
+		float2, isFloat2 := floatValue(v2)
+		return isFloat1 && isFloat2 && float1 == float2
 	}
 }
 
-// normalizeValue allows comparisons between json.Number and float/integer values.
-func normalizeValue(v interface{}) string {
-	floatVal, isFloat := v.(float64)
-
-	if !isFloat {
-		if number, isNumber := v.(json.Number); isNumber {
-			var floatErr error
-			floatVal, floatErr = number.Float64()
-			if floatErr == nil {
-				isFloat = true
-			}
-		}
-	}
-	if isFloat {
-		return fmt.Sprintf("%f", floatVal)
-	} else if str, isString := v.(string); isString {
-		return str
-	} else {
-		return fmt.Sprintf("%s", v)
+// floatValue allows comparisons between json.Number and float values.
+func floatValue(v interface{}) (float64, bool) {
+	switch number := v.(type) {
+	case float64:
+		return number, true
+	case json.Number:
+		value, err := number.Float64()
+		return value, err == nil
+	default:
+		return 0, false
 	}
 }
 
@@ -533,12 +537,12 @@ func CompareValues(v1 interface{}, v2 interface{}) bool {
 	v1Map, isv1Map := v1.(map[string]interface{})
 	v2Map, isv2Map := v2.(map[string]interface{})
 
-	if !isv1Map && !isv2Map && v1 == v2 {
+	if !isv1Map && !isv2Map && equalJSON(v1, v2) {
 		return true
 	}
 
 	if IsValue(v1) && IsValue(v2) {
-		if v1Map["@value"] == v2Map["@value"] &&
+		if equalJSON(v1Map["@value"], v2Map["@value"]) &&
 			v1Map["@type"] == v2Map["@type"] &&
 			v1Map["@language"] == v2Map["@language"] &&
 			v1Map["@index"] == v2Map["@index"] {
@@ -553,6 +557,17 @@ func CompareValues(v1 interface{}, v2 interface{}) bool {
 	}
 
 	return false
+}
+
+// equalJSON returns true if v1 equals v2. The value of a JSON literal can be an object or an array,
+// which can't be compared with the == operator.
+func equalJSON(v1 interface{}, v2 interface{}) bool {
+	switch v1.(type) {
+	case map[string]interface{}, []interface{}:
+		return reflect.DeepEqual(v1, v2)
+	default:
+		return v1 == v2
+	}
 }
 
 // CloneDocument returns a cloned instance of the given document

@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -85,7 +87,10 @@ const (
 	ParseError      ErrorCode = "parse error"
 	IOError         ErrorCode = "io error"
 	InvalidProperty ErrorCode = "invalid property"
+	InvalidRDF      ErrorCode = "statement can not be converted to RDF"
 	UnknownError    ErrorCode = "unknown error"
+
+	WorkLimitExceeded ErrorCode = "processing the document takes more work than allowed"
 )
 
 func (e JsonLdError) Error() string {

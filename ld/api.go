@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -20,6 +22,7 @@ package ld
 //
 // Warning: using this interface directly is highly discouraged. Please use JsonLdProcessor instead.
 type JsonLdApi struct { //nolint:stylecheck
+	work *workCounter // counts the work of the operation that uses this instance
 }
 
 // NewJsonLdApi creates a new instance of JsonLdApi.

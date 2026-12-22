@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -27,8 +29,18 @@ const (
 	AlgorithmURGNA2012 = "URGNA2012"
 )
 
-func (api *JsonLdApi) Normalize(dataset *RDFDataset, opts *JsonLdOptions) (interface{}, error) {
+func (api *JsonLdApi) Normalize(dataset *RDFDataset, opts *JsonLdOptions) (result interface{}, err error) {
+	if opts.work == nil {
+		opts = opts.Copy()
+		opts.startWork()
+	}
+	defer func() {
+		if err = opts.work.result(err); err != nil {
+			result = nil
+		}
+	}()
 	algo := NewNormalisationAlgorithm(opts.Algorithm)
+	algo.work = opts.work
 	return algo.Main(dataset, opts)
 }
 
@@ -43,6 +55,8 @@ type NormalisationAlgorithm struct {
 	quads            []*Quad
 	lines            []string
 	version          string
+	predicates       map[string][]byte // results of getRelatedPredicate, by predicate
+	work             *workCounter
 }
 
 func NewNormalisationAlgorithm(version string) *NormalisationAlgorithm {
@@ -51,6 +65,7 @@ func NewNormalisationAlgorithm(version string) *NormalisationAlgorithm {
 		canonicalIssuer: NewIdentifierIssuer("_:c14n"),
 		quads:           make([]*Quad, 0),
 		version:         version,
+		predicates:      make(map[string][]byte),
 	}
 }
 
@@ -59,6 +74,11 @@ func (na *NormalisationAlgorithm) Quads() []*Quad {
 }
 
 func (na *NormalisationAlgorithm) Normalize(dataset *RDFDataset) {
+	// there is no error without a limit, and only JsonLdApi.Normalize sets one
+	_ = na.normalize(dataset)
+}
+
+func (na *NormalisationAlgorithm) normalize(dataset *RDFDataset) error {
 	// 1) Create the normalisation state
 
 	// 2) For every quad in input dataset:
@@ -75,6 +95,9 @@ func (na *NormalisationAlgorithm) Normalize(dataset *RDFDataset) {
 				}
 			}
 
+			if err := na.work.spend(quadWork(quad)); err != nil {
+				return err
+			}
 			na.quads = append(na.quads, quad)
 
 			// 2.1) For each blank node that occurs in the quad, add
@@ -179,7 +202,7 @@ func (na *NormalisationAlgorithm) Normalize(dataset *RDFDataset) {
 		idList := na.hashToBlankNodes[hash]
 		// 6.1) Create hash path list where each item will be a result of
 		// running the Hash N-Degree Quads algorithm.
-		hashPaths := make(map[string][]*IdentifierIssuer)
+		hashPaths := make(map[string][][]string)
 
 		// 6.2) For each blank node identifier identifier in identifier list:
 		for _, id := range idList {
@@ -201,12 +224,12 @@ func (na *NormalisationAlgorithm) Normalize(dataset *RDFDataset) {
 			// 6.2.4) Run the Hash N-Degree Quads algorithm, passing
 			// temporary issuer, and append the result to the hash path
 			// list.
-			hash, newIssuer := na.hashNDegreeQuads(id, issuer)
-			issuerList, hasList := hashPaths[hash]
-			if !hasList {
-				issuerList = make([]*IdentifierIssuer, 0)
+			hash, err := na.hashNDegreeQuads(id, issuer)
+			if err != nil {
+				return err
 			}
-			hashPaths[hash] = append(issuerList, newIssuer)
+			// Note: Only the order of the issued identifiers is needed.
+			hashPaths[hash] = append(hashPaths[hash], issuer.existingOrder)
 		}
 
 		// 6.3) For each result in the hash path list,
@@ -219,13 +242,13 @@ func (na *NormalisationAlgorithm) Normalize(dataset *RDFDataset) {
 		}
 		sort.Strings(sortedHashes)
 		for _, hash := range sortedHashes {
-			for _, resultIssuer := range hashPaths[hash] {
+			for _, existingOrder := range hashPaths[hash] {
 				// 6.3.1) For each blank node identifier, existing identifier,
 				// that was issued a temporary identifier by identifier issuer
 				// in result, issue a canonical identifier, in the same order,
 				// using the Issue Identifier algorithm, passing canonical
 				// issuer and existing identifier.
-				for _, existing := range resultIssuer.existingOrder {
+				for _, existing := range existingOrder {
 					na.canonicalIssuer.GetId(existing)
 				}
 			}
@@ -265,21 +288,20 @@ func (na *NormalisationAlgorithm) Normalize(dataset *RDFDataset) {
 
 	// sort normalized output
 	sort.Sort(na)
+	return nil
 }
 
 func (na *NormalisationAlgorithm) Main(dataset *RDFDataset, opts *JsonLdOptions) (interface{}, error) {
 	// Steps 1 through 7.2, plus sorting
-	na.Normalize(dataset)
+	if err := na.normalize(dataset); err != nil {
+		return nil, err
+	}
 
 	// 8) Return the normalized dataset.
 	// handle output format
 	if opts.Format != "" {
 		if opts.Format == "application/n-quads" || opts.Format == "application/nquads" {
-			rval := ""
-			for _, n := range na.lines {
-				rval += n
-			}
-			return rval, nil
+			return strings.Join(na.lines, ""), nil
 		} else {
 			return nil, NewJsonLdError(UnknownFormat, opts.Format)
 		}
@@ -403,7 +425,7 @@ func (na *NormalisationAlgorithm) hashRelatedBlankNode(related string, quad *Qua
 	// 3) If position is not g, append <, the value of the predicate in
 	// quad, and > to input.
 	if position != "g" {
-		md.Write([]byte(na.getRelatedPredicate(quad)))
+		md.Write(na.getRelatedPredicate(quad))
 	}
 
 	// 4) Append identifier to input.
@@ -415,11 +437,17 @@ func (na *NormalisationAlgorithm) hashRelatedBlankNode(related string, quad *Qua
 }
 
 // 4.8) Hash N-Degree Quads
-func (na *NormalisationAlgorithm) hashNDegreeQuads(id string, issuer *IdentifierIssuer) (string, *IdentifierIssuer) {
+//
+// Note: The algorithm gives every permutation its own copy of issuer, and returns the one that it chooses. The copies
+// take a lot of memory, so this changes issuer itself, and removes the identifiers again for the next permutation.
+func (na *NormalisationAlgorithm) hashNDegreeQuads(id string, issuer *IdentifierIssuer) (string, error) {
 	// 1) Create a hash to related blank nodes map for storing hashes that
 	// identify related blank nodes.
 	// Note: 2) and 3) handled within `createHashToRelated`
-	hashToRelated := na.createHashToRelated(id, issuer)
+	hashToRelated, err := na.createHashToRelated(id, issuer)
+	if err != nil {
+		return "", err
+	}
 
 	// 4) Create an empty string, data to hash.
 	// Note: We create a hash object instead.
@@ -443,15 +471,29 @@ func (na *NormalisationAlgorithm) hashNDegreeQuads(id string, issuer *Identifier
 		chosenPath := ""
 
 		// 5.3) Create an unset chosen issuer variable.
-		var chosenIssuer *IdentifierIssuer
+		// Note: chosenOrder has the identifiers that the chosen permutation issued. It is only set when issuer is
+		// used for another permutation, until then issuer still has them (isChosen).
+		var chosenOrder []string
+		isChosen := false
+		start := len(issuer.existingOrder)
 
 		// 5.4) For each permutation of blank node list:
 		permutator := NewPermutator(blankNodes)
 		for permutator.HasNext() {
+			if err := na.work.spend(workPerObject + len(blankNodes)); err != nil {
+				return "", err
+			}
 			permutation := permutator.Next()
 
 			// 5.4.1) Create a copy of issuer, issuer copy.
-			issuerCopy := issuer.Clone()
+			if isChosen {
+				if err := na.work.spend(len(issuer.existingOrder) - start); err != nil {
+					return "", err
+				}
+				chosenOrder = append([]string(nil), issuer.existingOrder[start:]...)
+				isChosen = false
+			}
+			issuer.truncate(start)
 
 			// 5.4.2) Create a string path.
 			path := ""
@@ -465,6 +507,9 @@ func (na *NormalisationAlgorithm) hashNDegreeQuads(id string, issuer *Identifier
 			skipToNextPermutation := false
 
 			for _, related := range permutation {
+				if err := na.work.spend(scanWork(len(path))); err != nil {
+					return "", err
+				}
 				// 5.4.4.1) If a canonical identifier has been issued for
 				// related, append it to path.
 				if na.canonicalIssuer.HasId(related) {
@@ -475,14 +520,14 @@ func (na *NormalisationAlgorithm) hashNDegreeQuads(id string, issuer *Identifier
 					// 5.4.4.2.1) If issuer copy has not issued an
 					// identifier for related, append related to recursion
 					// list.
-					if !issuerCopy.HasId(related) {
+					if !issuer.HasId(related) {
 						recursionList = append(recursionList, related)
 					}
 
 					// 5.4.4.2.2) Use the Issue Identifier algorithm,
 					// passing issuer copy and related and append the result
 					// to path.
-					path += issuerCopy.GetId(related)
+					path += issuer.GetId(related)
 				}
 				// 5.4.4.3) If chosen path is not empty and the length of
 				// path is greater than or equal to the length of chosen
@@ -504,18 +549,20 @@ func (na *NormalisationAlgorithm) hashNDegreeQuads(id string, issuer *Identifier
 				// executing the Hash N-Degree Quads algorithm, passing
 				// related for identifier and issuer copy for path
 				// identifier issuer.
-				resultHash, resultIssuer := na.hashNDegreeQuads(related, issuerCopy)
+				resultHash, err := na.hashNDegreeQuads(related, issuer)
+				if err != nil {
+					return "", err
+				}
+				if err = na.work.spend(scanWork(len(path))); err != nil {
+					return "", err
+				}
 
 				// 5.4.5.2) Use the Issue Identifier algorithm, passing
 				// issuer copy and related and append the result to path.
-				path += issuerCopy.GetId(related)
+				path += issuer.GetId(related)
 
 				// 5.4.5.3) Append <, the hash in result, and > to path.
 				path += "<" + resultHash + ">"
-
-				// 5.4.5.4) Set issuer copy to the identifier issuer in
-				// result.
-				issuerCopy = resultIssuer
 
 				// 5.4.5.5) If chosen path is not empty and the length of
 				// path is greater than or equal to the length of chosen
@@ -536,7 +583,7 @@ func (na *NormalisationAlgorithm) hashNDegreeQuads(id string, issuer *Identifier
 			// issuer to issuer copy.
 			if len(chosenPath) == 0 || path < chosenPath {
 				chosenPath = path
-				chosenIssuer = issuerCopy
+				isChosen = true
 			}
 		}
 
@@ -544,11 +591,19 @@ func (na *NormalisationAlgorithm) hashNDegreeQuads(id string, issuer *Identifier
 		md.Write([]byte(chosenPath))
 
 		// 5.6) Replace issuer, by reference, with chosen issuer.
-		issuer = chosenIssuer
+		if !isChosen {
+			if err := na.work.spend(workPerHash * len(chosenOrder)); err != nil {
+				return "", err
+			}
+			issuer.truncate(start)
+			for _, existing := range chosenOrder {
+				issuer.GetId(existing)
+			}
+		}
 	}
 	// 6) Return issuer and the hash that results from passing data to hash
 	// through the hash algorithm.
-	return encodeHex(md.Sum(nil)), issuer
+	return encodeHex(md.Sum(nil)), nil
 }
 
 // helper to create appropriate hash object
@@ -570,16 +625,22 @@ func (na *NormalisationAlgorithm) hashNQuads(nquads []string) string {
 }
 
 // helper for getting a related predicate
-func (na *NormalisationAlgorithm) getRelatedPredicate(quad *Quad) string {
-	if na.version == AlgorithmURDNA2015 {
-		return "<" + quad.Predicate.GetValue() + ">"
-	} else {
-		return quad.Predicate.GetValue()
+func (na *NormalisationAlgorithm) getRelatedPredicate(quad *Quad) []byte {
+	predicate := quad.Predicate.GetValue()
+	result, found := na.predicates[predicate]
+	if !found {
+		if na.version == AlgorithmURDNA2015 {
+			result = []byte("<" + predicate + ">")
+		} else {
+			result = []byte(predicate)
+		}
+		na.predicates[predicate] = result
 	}
+	return result
 }
 
 // helper for creating hash to related blank nodes map
-func (na *NormalisationAlgorithm) createHashToRelated(id string, issuer *IdentifierIssuer) map[string][]string {
+func (na *NormalisationAlgorithm) createHashToRelated(id string, issuer *IdentifierIssuer) (map[string][]string, error) {
 	// 1) Create a hash to related blank nodes map for storing hashes that
 	// identify related blank nodes.
 	hashToRelated := make(map[string][]string)
@@ -587,11 +648,19 @@ func (na *NormalisationAlgorithm) createHashToRelated(id string, issuer *Identif
 	// 2) Get a reference, quads, to the list of quads in the blank node to
 	// quads map for the key identifier.
 	quads := na.blankNodeInfo[id]["quads"].([]*Quad)
+	// the number of issued identifiers shows how deep the recursion is
+	if err := na.work.spend(workPerObject + len(issuer.existingOrder)/64); err != nil {
+		return nil, err
+	}
 
 	// 3) For each quad in quads:
 	var related, position string
 	if na.version == AlgorithmURDNA2015 {
 		for _, quad := range quads {
+			if err := na.work.spend(workPerHash + 2*scanWork(len(quad.Predicate.GetValue()))); err != nil {
+				return nil, err
+			}
+
 			// 3.1) For each component in quad, if component is the subject,
 			// object, and graph name and it is a blank node that is not
 			// identified by identifier:
@@ -625,6 +694,10 @@ func (na *NormalisationAlgorithm) createHashToRelated(id string, issuer *Identif
 		}
 	} else {
 		for _, quad := range quads {
+			if err := na.work.spend(workPerHash + 2*scanWork(len(quad.Predicate.GetValue()))); err != nil {
+				return nil, err
+			}
+
 			// 3.1) If the quad's subject is a blank node that does not match
 			// identifier, set hash to the result of the Hash Related Blank Node
 			// algorithm, passing the blank node identifier for subject as
@@ -656,7 +729,7 @@ func (na *NormalisationAlgorithm) createHashToRelated(id string, issuer *Identif
 			hashToRelated[hash] = append(relatedList, related)
 		}
 	}
-	return hashToRelated
+	return hashToRelated, nil
 }
 
 const hexDigit = "0123456789abcdef"

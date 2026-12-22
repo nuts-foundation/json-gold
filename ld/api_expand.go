@@ -12,6 +12,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// This file has been modified by the contributors of https://github.com/nuts-foundation/json-gold
 
 package ld
 
@@ -49,6 +51,10 @@ func (api *JsonLdApi) expandElement(activeCtx *Context, activeProperty string, e
 		frameExpansion = false
 	}
 
+	if err := opts.work.spend(workPerObject); err != nil {
+		return nil, err
+	}
+
 	// 3)
 	switch elem := element.(type) {
 	case []interface{}:
@@ -68,6 +74,9 @@ func (api *JsonLdApi) expandElement(activeCtx *Context, activeProperty string, e
 				if isList {
 					// if the active property is @list or its container mapping is set to @list and v is an array,
 					// change it to a list object
+					if err := opts.work.spend(workPerObject); err != nil {
+						return nil, err
+					}
 					v = map[string]interface{}{
 						"@list": v,
 					}
@@ -78,6 +87,9 @@ func (api *JsonLdApi) expandElement(activeCtx *Context, activeProperty string, e
 				// 3.2.3)
 				vList, isList := v.([]interface{})
 				if isList {
+					if err := opts.work.spend(len(vList) / 10); err != nil {
+						return nil, err
+					}
 					resultList = append(resultList, vList...)
 				} else {
 					resultList = append(resultList, v)
@@ -146,7 +158,7 @@ func (api *JsonLdApi) expandElement(activeCtx *Context, activeProperty string, e
 
 		// if element has a context, process it
 		if hasContext {
-			newCtx, err := activeCtx.Parse(elemCtx)
+			newCtx, err := activeCtx.parse(elemCtx, nil, false, true, false, false)
 			if err != nil {
 				return nil, err
 			}
@@ -261,7 +273,7 @@ func (api *JsonLdApi) expandElement(activeCtx *Context, activeProperty string, e
 				} else {
 					for _, v := range types {
 						vStr, isString := v.(string)
-						if !(isEmptyObject(v) || (isString && IsAbsoluteIri(vStr) && !strings.HasPrefix(vStr, "_:"))) {
+						if !(isEmptyObject(v) || (isString && opts.work.isAbsoluteIri(vStr) && !strings.HasPrefix(vStr, "_:"))) {
 							return nil, NewJsonLdError(InvalidTypedValue,
 								"an element containing @value and @type must have an absolute IRI for the value of @type")
 						}
@@ -337,7 +349,14 @@ func (api *JsonLdApi) expandElement(activeCtx *Context, activeProperty string, e
 }
 
 func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, expandedActiveProperty string, elem map[string]interface{}, resultMap map[string]interface{}, typeKey string, opts *JsonLdOptions, typeScopedContext *Context, frameExpansion bool, pointer string) error {
-	inputType := elem[typeKey]
+	if err := opts.work.spend(workPerKey * len(elem)); err != nil {
+		return err
+	}
+
+	var inputType interface{}
+	if typeKey != "" { // it's empty if the object has no type
+		inputType = elem[typeKey]
+	}
 	if inputType != nil {
 		if itArray, isArray := inputType.([]interface{}); isArray {
 			if len(itArray) > 0 {
@@ -355,7 +374,11 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 		}
 		if inputType != nil {
 			var err error
-			inputType, err = activeCtx.ExpandIri(inputType.(string), false, true, nil, nil)
+			inputTypeStr, isString := inputType.(string)
+			if !isString {
+				return NewJsonLdError(InvalidTypeValue, "@type value must be a string or array of strings")
+			}
+			inputType, err = activeCtx.ExpandIri(inputTypeStr, false, true, nil, nil)
 			if err != nil {
 				return err
 			}
@@ -525,7 +548,7 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 					expandedValues := make([]interface{}, 0)
 					for _, v := range Arrayify(value) {
 						if vStr, isString := v.(string); isString {
-							expandedValues = append(expandedValues, strings.ToLower(vStr))
+							expandedValues = append(expandedValues, opts.work.toLower(vStr))
 						} else {
 							expandedValues = append(expandedValues, v)
 						}
@@ -536,7 +559,7 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 					if !isString {
 						return NewJsonLdError(InvalidLanguageTaggedString, "@language value must be a string")
 					}
-					expandedValue = strings.ToLower(vStr)
+					expandedValue = opts.work.toLower(vStr)
 				}
 			} else if expandedProperty == "@direction" {
 
@@ -549,7 +572,7 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 					expandedValues := make([]interface{}, 0)
 					for _, v := range Arrayify(value) {
 						if vStr, isString := v.(string); isString {
-							expandedValues = append(expandedValues, strings.ToLower(vStr))
+							expandedValues = append(expandedValues, opts.work.toLower(vStr))
 						} else {
 							expandedValues = append(expandedValues, v)
 						}
@@ -574,13 +597,21 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 					continue
 				}
 				// 7.4.9.2)
-				expandedValue, _ = api.expandElement(activeCtx, activeProperty, value, opts, false, nil, keyPointer)
+				var err error
+				expandedValue, err = api.expandElement(activeCtx, activeProperty, value, opts, false, nil, keyPointer)
+				if err != nil {
+					return err
+				}
 
 				// NOTE: step not in the spec yet
 				expandedValue = Arrayify(expandedValue)
 
 			} else if expandedProperty == "@set" { // 7.4.10)
-				expandedValue, _ = api.expandElement(activeCtx, activeProperty, value, opts, false, nil, keyPointer)
+				var err error
+				expandedValue, err = api.expandElement(activeCtx, activeProperty, value, opts, false, nil, keyPointer)
+				if err != nil {
+					return err
+				}
 			} else if expandedProperty == "@reverse" { // 7.4.11)
 				_, isMap := value.(map[string]interface{})
 				if !isMap {
@@ -668,7 +699,11 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 				// nested keys
 				nests = append(nests, key)
 			} else if expandedProperty == "@default" {
-				expandedValue, _ = api.expandElement(activeCtx, expandedProperty, value, opts, false, nil, keyPointer)
+				var err error
+				expandedValue, err = api.expandElement(activeCtx, expandedProperty, value, opts, false, nil, keyPointer)
+				if err != nil {
+					return err
+				}
 			} else if expandedProperty == "@explicit" ||
 				expandedProperty == "@embed" ||
 				expandedProperty == "@requireAll" ||
@@ -718,11 +753,14 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 							fmt.Sprintf("expected %v to be a string", item))
 					}
 
+					if err := opts.work.spend(workPerObject + textWork(len(language))); err != nil {
+						return err
+					}
 					v := map[string]interface{}{
 						"@value": item,
 					}
 					if expandedLanguage != "@none" {
-						v["@language"] = strings.ToLower(language)
+						v["@language"] = opts.work.toLower(language)
 					}
 					if hasDir {
 						if dir != nil {
@@ -802,6 +840,9 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 			expandedValueMap, isMap := expandedValue.(map[string]interface{})
 			_, containsList := expandedValueMap["@list"]
 			if !isMap || !containsList {
+				if err := opts.work.spend(2 * workPerObject); err != nil {
+					return err
+				}
 				newExpandedValue := make(map[string]interface{}, 1)
 				_, isList := expandedValue.([]interface{})
 				if !isList {
@@ -820,6 +861,10 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 			evList := Arrayify(expandedValue)
 			rVal := make([]interface{}, 0)
 			for _, ev := range evList {
+				// a map and an array for every value
+				if err := opts.work.spend(3 * workPerObject); err != nil {
+					return err
+				}
 				ev = map[string]interface{}{
 					"@graph": Arrayify(ev),
 				}
@@ -910,7 +955,10 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 			hasValues := false
 			if isMap {
 				for k := range nvMap {
-					expanded, _ := activeCtx.ExpandIri(k, false, true, nil, nil)
+					expanded, err := activeCtx.ExpandIri(k, false, true, nil, nil)
+					if err != nil {
+						return err
+					}
 					if expanded == "@value" {
 						hasValues = true
 						break
@@ -934,6 +982,9 @@ func (api *JsonLdApi) expandIndexMap(activeCtx *Context, activeProperty string, 
 	// 7.6.1)
 	var expandedValueList []interface{}
 	// 7.6.2)
+	if err := opts.work.spend(workPerKey * len(value)); err != nil {
+		return nil, err
+	}
 	for _, key := range GetOrderedKeys(value) {
 		keyPointer := jsonPointerChild(opts, pointer, key)
 		indexValue := value[key]
@@ -941,7 +992,7 @@ func (api *JsonLdApi) expandIndexMap(activeCtx *Context, activeProperty string, 
 		indexCtx := activeCtx
 		// if indexKey is @type, there may be a context defined for it
 		if td := activeCtx.GetTermDefinition(key); indexKey == "@type" && td != nil && td.HasContext {
-			newCtx, err := activeCtx.Parse(td.Context)
+			newCtx, err := activeCtx.parse(td.Context, nil, false, true, false, false)
 			if err != nil {
 				return nil, err
 			}
@@ -989,6 +1040,9 @@ func (api *JsonLdApi) expandIndexMap(activeCtx *Context, activeProperty string, 
 		// 7.6.2.3)
 		for _, itemValue := range indexValue.([]interface{}) {
 			if asGraph && !IsGraph(itemValue) {
+				if err := opts.work.spend(3 * workPerObject); err != nil {
+					return nil, err
+				}
 				itemValue = map[string]interface{}{
 					"@graph": Arrayify(itemValue),
 				}

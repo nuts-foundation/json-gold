@@ -80,3 +80,13 @@ func (ii *IdentifierIssuer) HasId(oldID string) bool { //nolint:stylecheck
 	_, hasKey := ii.existing[oldID]
 	return hasKey
 }
+
+// truncate removes all identifiers except for the first n, so they can be issued again in another order.
+// It only works if no identifiers are issued for an empty string.
+func (ii *IdentifierIssuer) truncate(n int) {
+	for _, oldID := range ii.existingOrder[n:] {
+		delete(ii.existing, oldID)
+		ii.counter--
+	}
+	ii.existingOrder = ii.existingOrder[:n]
+}
